@@ -1,0 +1,22 @@
+{
+  "foliostemperature.stage.critical_hypothermia": "Critical Hypothermia",
+  "foliostemperature.stage.severe_hypothermia": "Severe Hypothermia",
+  "foliostemperature.stage.hypothermia": "Hypothermia",
+  "foliostemperature.stage.mild_hypothermia": "Mild Hypothermia",
+  "foliostemperature.stage.freezing": "Freezing",
+  "foliostemperature.stage.cold": "Cold",
+  "foliostemperature.stage.chilly": "Chilly",
+  "foliostemperature.stage.cool": "Cool",
+  "foliostemperature.stage.balanced": "Balanced",
+  "foliostemperature.stage.warm": "Warm",
+  "foliostemperature.stage.very_warm": "Very Warm",
+  "foliostemperature.stage.hot": "Hot",
+  "foliostemperature.stage.sweltering": "Sweltering",
+  "foliostemperature.stage.heat_exhaustion": "Heat Exhaustion",
+  "foliostemperature.stage.heatstroke": "Heatstroke",
+  "foliostemperature.stage.critical_hyperthermia": "Critical Hyperthermia",
+  "foliostemperature.alert.cold": "You are losing core warmth — seek shelter or fire.",
+  "foliostemperature.alert.hot": "You are overheating — seek shade or water.",
+  "death.attack.foliostemperature.hypothermia": "%1$s froze to death",
+  "death.attack.foliostemperature.hyperthermia": "%1$s succumbed to heatstroke"
+}
