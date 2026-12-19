@@ -1,38 +1,3 @@
-Here are your 3 final, upload-ready files for NeoForge 1.21.1, cleanly organized
-with zero external hard dependencies and verified against your 90-mod server
-list:
-
-1.  FoliosTemperature.java — Full bug-fixed thermal engine, 2-record DFU-safe
-    CODEC persistence (including .copyOnDeath() + End portal fix),
-    Acclimatization & Thermal Shock, real Armor Material Insulation (Leather/fur
-    cold ward + powder snow boot protection + metal midday sun-heat + Netherite
-    Nether ward), wall occlusion, median-ceiling shelter scan, instant
-    door/campfire/cauldron rescan, flash-evaporation in Nether/fire, Create
-    (Blaze Burner + Encased Fan air-streams), Brewin' And Chewin' (Heating Cask
-    + Ice Crate + Alcohol vasodilation/"false warmth"), Burnt wildfire heat,
-    Traveler's Lantern / Curios belt-lantern warmth, Farmer's Delight + all 7
-    Delight addons, Small Ships / AstikorCarts, fixed Serene Seasons (+ Plus) &
-    Thirst Was Taken hooks, graduated debuffs & rewards (including Thriving
-    comfort streak, Fresh Air vent Haste, Refreshed exact +8% speed modifier,
-    Stuffy regen pause), death tips, shared item tooltip classifier, and
-    upgraded /temperature status, /temperature debug, /temperature set.
-2.  TemperatureHud.java — Exact same clean layout you approved (18×18 Avatar |
-    twin thin Cold | Hot bars | 1.0f Celsius + conditional arrow | 0.72f
-    description | 0.68f chips & whispers), now with richer Avatar expressions
-    (steam wisps, rain taps, snowflakes on hair, spicy ember, iced twinkle,
-    tipsy sparkle, burning flames, frost/breath, sweat drops, warning glint),
-    localized icon+value chips (Rested, Insul., Hot Gear, Nether Ward, Thriving,
-    Cold-Hardy/Heat-Hardy, Shock!, Spicy, Iced, Fresh!, Fatigue, +Thirst, Tipsy,
-    exact -1/20s / -1/33s / -1/14s drain), and clean single-line item tooltips.
-3.  en_us.json — Complete, strict JSON covering every stage, HUD label, chip,
-    tooltip, alert, death tip, and flavor whisper (zero missing keys).
-
-(Honest note: Enhanced Celestials 2 is intentionally omitted from reflection
-guessing since its internal API wasn't verifiable — zero startup risk on your
-server.)
-
-1. src/main/java/com/foliostemperature/FoliosTemperature.java
-
 package com.foliostemperature;
 
 import com.mojang.brigadier.arguments.DoubleArgumentType;
