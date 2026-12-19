@@ -3493,6 +3493,279 @@ public class FoliosTemperature {
             TemperatureData.syncToClient(player, data);
         }
 
-        @SubscribeEvent
+                @SubscribeEvent
         public static void onPlayerWakeUp(PlayerWakeUpEvent event) {
-            if (!(event.getEntity() instanceof ServerPlayer player)) return
+            if (!(event.getEntity() instanceof ServerPlayer player)) return;
+            if (!event.wakeImmediately() && !event.updateLevel()) {
+                TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                data.bodyTemp += (TemperatureState.NEUTRAL_C - data.bodyTemp) * 0.25;
+                data.wetness *= 0.3;
+                if (TemperatureConfig.COMMON.enableFunGimmicks.get()) {
+                    if (data.shelterKind == ShelterKind.INDOORS || data.shelterKind == ShelterKind.CAVE) {
+                        boolean heated = data.cachedCampfireProx > 0.15 || data.cachedStoveProx > 0.15
+                                || data.cachedFurnace || data.cachedHeatingCask;
+                        data.bedWarmthTicks = heated ? 700 : 500;
+                        data.setScenarioMoment("Bed Warmth", 90);
+                        TemperatureEffects.whisper(player, data, "bed_warmth", 0xF2D492, 600, false);
+                    } else {
+                        data.wetness = Math.max(data.wetness, 0.28);
+                        data.setScenarioMoment("Dewy Morning", 90);
+                        TemperatureEffects.whisper(player, data, "dewy_morning", 0xB8DCE8, 600, false);
+                    }
+                }
+                TemperatureData.syncToClient(player, data);
+            }
+        }
+
+        @SubscribeEvent
+        public static void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
+            if (event.getHand() != InteractionHand.MAIN_HAND) return;
+            if (!(event.getEntity() instanceof ServerPlayer player)) return;
+
+            Level level = event.getLevel();
+            BlockPos pos = event.getPos();
+            BlockState state = level.getBlockState(pos);
+            TemperatureData.PlayerTempData data = TemperatureData.get(player);
+
+            // Throttled instant rescan (4-tick cooldown prevents door/trapdoor spam lag on 90-mod servers!)
+            Block b = state.getBlock();
+            if (state.is(BlockTags.DOORS) || state.is(BlockTags.TRAPDOORS) || state.is(BlockTags.FENCE_GATES)
+                    || b instanceof CampfireBlock || b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE
+                    || b == Blocks.SMOKER || b == Blocks.WATER_CAULDRON) {
+                if (player.tickCount - data.lastRescanTick >= 4) {
+                    data.lastRescanTick = player.tickCount;
+                    data.lastScanPos = null;
+                }
+            }
+
+            if (!TemperatureConfig.COMMON.enableFunGimmicks.get()) return;
+            if (player.isCreative() || player.isSpectator()) return;
+            if (!state.is(Blocks.WATER_CAULDRON)) return;
+
+            ItemStack held = player.getMainHandItem();
+            if (!held.isEmpty()) {
+                Item hi = held.getItem();
+                if (hi instanceof BucketItem || hi instanceof PotionItem || hi == Items.GLASS_BOTTLE
+                        || hi instanceof DyeItem || hi instanceof BannerItem
+                        || (hi instanceof ArmorItem ai && ai.getMaterial().is(ArmorMaterials.LEATHER))) {
+                    return;
+                }
+                if (!player.isOnFire()) return;
+            }
+
+            boolean burning = player.isOnFire();
+            if (data.bodyTemp < 37.8 && !burning) return;
+
+            if (burning) player.clearFire();
+            data.bodyTemp = Math.max(37.0, data.bodyTemp - 0.55);
+            data.wetness = Math.max(data.wetness, 0.45);
+            data.setComfort(2, 440);
+            data.setScenarioMoment(burning ? "Extinguished!" : "Cool Rinse", 80);
+            if (level instanceof ServerLevel sl) {
+                if (TemperatureConfig.COMMON.enableParticles.get()) {
+                    sl.sendParticles(burning ? ParticleTypes.CLOUD : ParticleTypes.SPLASH,
+                            pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5, 8, 0.25, 0.15, 0.25, 0.05);
+                }
+                if (TemperatureConfig.COMMON.enableDangerSound.get()) {
+                    sl.playSound(null, pos, burning ? SoundEvents.FIRE_EXTINGUISH : SoundEvents.GENERIC_SPLASH,
+                            SoundSource.PLAYERS, 0.28f, 1.2f);
+                }
+            }
+            LayeredCauldronBlock.lowerFillLevel(state, level, pos);
+            TemperatureEffects.whisper(player, data, burning ? "extinguished_steam" : "cauldron_rinse", 0x6AD8EC, 400, false);
+            TemperatureData.syncToClient(player, data);
+            event.setCancellationResult(InteractionResult.SUCCESS);
+            event.setCanceled(true);
+        }
+
+        @SubscribeEvent
+        public static void onItemConsumed(LivingEntityUseItemEvent.Finish event) {
+            if (event.getEntity() instanceof ServerPlayer player) {
+                TemperatureEffects.handleItemConsumed(player, event.getItem(), TemperatureData.get(player));
+            }
+        }
+
+        @SubscribeEvent
+        public static void onProjectileImpact(ProjectileImpactEvent event) {
+            if (event.getProjectile() instanceof ThrownPotion potion && potion.level() instanceof ServerLevel level) {
+                PotionContents contents = potion.getItem().get(DataComponents.POTION_CONTENTS);
+                if (contents != null && contents.is(Potions.WATER)) {
+                    Vec3 hit = event.getRayTraceResult().getLocation();
+                    for (ServerPlayer player : level.getEntitiesOfClass(ServerPlayer.class, new AABB(hit, hit).inflate(3.5))) {
+                        if (player.isCreative() || player.isSpectator()) continue;
+                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                        data.wetness = Math.max(data.wetness, 0.75);
+                        data.postSwimTicks = 240;
+                        if (data.bodyTemp > 38.0) {
+                            data.setComfort(2, 420);
+                            data.setScenarioMoment("Water Splash", 70);
+                        }
+                        TemperatureEffects.whisper(player, data, "water_splash_cool", 0x6AD4F5, 600, false);
+                        TemperatureData.syncToClient(player, data);
+                    }
+                }
+            } else if (TemperatureConfig.COMMON.enableFunGimmicks.get()
+                    && event.getProjectile() instanceof Snowball snowball
+                    && snowball.level() instanceof ServerLevel level
+                    && event.getRayTraceResult() instanceof EntityHitResult ehr
+                    && ehr.getEntity() instanceof ServerPlayer hitPlayer
+                    && !hitPlayer.isCreative() && !hitPlayer.isSpectator()) {
+                TemperatureData.PlayerTempData data = TemperatureData.get(hitPlayer);
+                if (data.bodyTemp >= 37.3) {
+                    data.bodyTemp = Math.max(36.8, data.bodyTemp - 0.25);
+                    data.wetness = Math.min(1.0, data.wetness + 0.10);
+                    data.setScenarioMoment("Snowball Splash", 70);
+                    if (TemperatureConfig.COMMON.enableParticles.get()) {
+                        level.sendParticles(ParticleTypes.SNOWFLAKE, hitPlayer.getX(), hitPlayer.getY() + 1.1, hitPlayer.getZ(), 5, 0.25, 0.25, 0.25, 0.02);
+                    }
+                    TemperatureEffects.whisper(hitPlayer, data, "snowball_friend", 0x9BE0FF, 500, false);
+                    TemperatureData.syncToClient(hitPlayer, data);
+                }
+            }
+        }
+
+        @SubscribeEvent
+        public static void onLivingHeal(LivingHealEvent event) {
+            if (!(event.getEntity() instanceof ServerPlayer player)) return;
+            if (!TemperatureConfig.COMMON.enablePunishments.get()) return;
+            if (event.getAmount() > 1.05f) return;
+            TemperatureData.PlayerTempData data = TemperatureData.get(player);
+            if (data.bodyTemp < 32.8 || data.bodyTemp >= 40.8) event.setAmount(event.getAmount() * 0.5f);
+        }
+    }
+
+    // ==================== 8. COMMANDS ====================
+    public static final class TemperatureCommands {
+        @SubscribeEvent
+        public static void onRegisterCommands(RegisterCommandsEvent event) {
+            event.getDispatcher().register(Commands.literal("temperature")
+                    .then(Commands.literal("get").executes(ctx -> {
+                        ServerPlayer player = ctx.getSource().getPlayerOrException();
+                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                        TemperatureState state = TemperatureState.fromCelsius(data.bodyTemp);
+                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
+                                "Body: %.2f°C (%s) | Target: %.2f°C | Wet: %.0f%% | %s",
+                                data.bodyTemp, Component.translatable(state.getTranslationKey()).getString(),
+                                data.targetTemp, data.wetness * 100.0, data.scenarioTag)).withColor(state.getColorRgb()), false);
+                        return 1;
+                    }))
+                    .then(Commands.literal("status").executes(ctx -> {
+                        ServerPlayer player = ctx.getSource().getPlayerOrException();
+                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                        TemperatureState state = TemperatureState.fromCelsius(data.bodyTemp);
+                        String acclimLabel = data.acclimation <= -0.25 ? String.format(Locale.US, "Cold-Hardy (%.0f%%)", -data.acclimation * 100.0)
+                                : (data.acclimation >= 0.25 ? String.format(Locale.US, "Heat-Hardy (%.0f%%)", data.acclimation * 100.0) : "Temperate");
+                        StringBuilder buffs = new StringBuilder();
+                        if (data.cachedHomeHearth) buffs.append("HomeHearth ");
+                        if (data.cachedChimneyFlue) buffs.append("Chimney ");
+                        if (data.cachedFanSuctionVent) buffs.append("SuctionVent ");
+                        if (data.cachedHuddleActive) buffs.append("Huddle ");
+                        if (data.cachedInHotSpring) buffs.append("HotSpring ");
+                        if (data.cachedInSableShip) buffs.append("Airship ");
+                        if (data.comfortType == 1 && data.comfortTicks > 0) buffs.append("Hearth ");
+                        if (data.comfortType == 2 && data.comfortTicks > 0) buffs.append("Refreshed(+8%Spd) ");
+                        if ((data.comfortType == 3 || data.comfortType == 4) && data.comfortTicks > 0) buffs.append("Cozy ");
+                        if (data.comfortStreakActive) buffs.append("Thriving ");
+                        if (data.bedWarmthTicks > 0) buffs.append("Rested ");
+                        if (data.freshAirTicks > 0) buffs.append("FreshAir ");
+                        if (data.mealTicks > 0) buffs.append("Meal ");
+                        if (data.shockTicks > 0) buffs.append(data.shockSign < 0 ? "ColdShock " : "HeatShock ");
+                        if (data.alcoholTicks > 0) buffs.append("Tipsy ");
+                        if (data.indoorHeatBuildup > 0.72) buffs.append("Stuffy ");
+                        if (data.foodBuffKind > 0 && data.foodBuffTicks > 0) buffs.append("FoodBuff ");
+                        String active = buffs.length() == 0 ? "None" : buffs.toString().trim();
+                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
+                                "[Folio's Temp] %.1f°C (%s) -> %.1f°C | %s [%s]\nAcclimation: %s | Armor Cold: +%.1f°C | Ench: %+.1f°C | Nether Ward: -%.1f°C\nActive: %s",
+                                data.bodyTemp, Component.translatable(state.getTranslationKey()).getString(), data.targetTemp,
+                                data.scenarioTag, data.shelterKind.name(),
+                                acclimLabel, data.armorColdBonus, data.dbgEnchantEffect, data.armorNetherShield, active)), false);
+                        return 1;
+                    }))
+                    .then(Commands.literal("scenarios").executes(ctx -> {
+                        ServerPlayer player = ctx.getSource().getPlayerOrException();
+                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                        StringBuilder buffs = new StringBuilder();
+                        if (data.comfortType == 1 && data.comfortTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.hearth_warmth").getString()).append(" ");
+                        if (data.comfortType == 2 && data.comfortTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.refreshed").getString()).append(" ");
+                        if ((data.comfortType == 3 || data.comfortType == 4) && data.comfortTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.rainy_hearth").getString()).append(" ");
+                        if (data.comfortStreakActive) buffs.append(Component.translatable("foliostemperature.buff.thriving").getString()).append(" ");
+                        if (data.bedWarmthTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.bed_warmth").getString()).append(" ");
+                        if (data.shockTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.shock").getString()).append(" ");
+                        if (player.hasEffect(MobEffects.FIRE_RESISTANCE)) buffs.append(Component.translatable("foliostemperature.buff.heat_shield").getString()).append(" ");
+                        if (player.hasEffect(MobEffects.CONDUIT_POWER)) buffs.append(Component.translatable("foliostemperature.buff.conduit").getString()).append(" ");
+                        if (data.indoorHeatBuildup > 0.55) buffs.append(Component.translatable("foliostemperature.buff.stuffy_air").getString()).append(" ");
+                        if (data.foodBuffKind > 0 && data.foodBuffTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.food_buff").getString()).append(" ");
+                        String activeBuffs = buffs.length() == 0 ? "None" : buffs.toString().trim();
+                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
+                                "[Folio's Temp] %s (%s)\nRoom Air: %.1f°C (%+.1f) | Leak: %.0f%% | Vent: %.0f%% (Chimney:%s Fan:%s) | Wind: %.2f\nBadges: %s",
+                                data.scenarioTag, data.shelterKind.name(), data.dbgRoomAir, data.roomTempOffset,
+                                data.cachedOpeningLeak * 100.0, data.cachedVentilation * 100.0,
+                                data.cachedChimneyFlue ? "Y" : "N", data.cachedFanSuctionVent ? "Y" : "N",
+                                data.lastWindFactor, activeBuffs)), false);
+                        return 1;
+                    }))
+                    .then(Commands.literal("debug").executes(ctx -> {
+                        ServerPlayer player = ctx.getSource().getPlayerOrException();
+                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
+                                "[Folio's Temp] Body: %.2f°C -> Target: %.2f°C (%+.3f°C/s) | %s [%s]\n"
+                                        + "Felt: %.1f°C | Biome: %.1f | Season: %+.1f | Time: %+.1f | Alt: %+.1f\n"
+                                        + "Shelter: %.0f%% | Room: %.1f°C | Leak: %+.1f°C (%.0f%%) | Vent: %.0f%% | Wind: %.2f\n"
+                                        + "Blocks: %+.1f°C | Fan: %+.1f°C | Wet: %.0f%% (%+.1f°C) | Act: %+.1f°C\n"
+                                        + "Armor: %+.1f°C | Ench: %+.1f°C | Acclim: %.2f (%+.1f°C) | Avg: %.1f°C | Shock: %ds | Grace: %ds",
+                                data.bodyTemp, data.targetTemp, data.ratePerSec, data.scenarioTag, data.shelterKind.name(),
+                                data.dbgAmbient, data.dbgBiome, data.dbgSeason, data.dbgTime, data.dbgAltitude,
+                                data.cachedShelter * 100.0, data.dbgRoomAir, data.dbgLeakPull, data.cachedOpeningLeak * 100.0,
+                                data.cachedVentilation * 100.0, data.lastWindFactor,
+                                data.dbgBlockNet, data.dbgFanEffect, data.wetness * 100.0, data.dbgWetnessEffect, data.dbgActivity,
+                                data.dbgArmorEffect, data.dbgEnchantEffect, data.acclimation, data.dbgAcclimEffect,
+                                data.recentAmbientAvg, data.shockTicks / 20, Math.max(0, data.graceTicks) / 20)), false);
+                        return 1;
+                    }))
+                    .then(Commands.literal("set").requires(src -> src.hasPermission(2))
+                            .then(Commands.argument("celsius", DoubleArgumentType.doubleArg(25.0, 45.0)).executes(ctx -> {
+                                ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                double val = DoubleArgumentType.getDouble(ctx, "celsius");
+                                TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                                data.bodyTemp = val;
+                                data.targetTemp = val;
+                                data.ratePerSec = 0.0;
+                                data.graceTicks = 0;
+                                data.corpseRunGrace = false;
+                                data.damageTimer = 0;
+                                data.shockTicks = 0;
+                                data.shockSign = 0;
+                                data.lastAlertTier = val < 31.2 ? -1 : (val >= 40.8 ? 1 : 0);
+                                data.prevShivering = val < 35.0;
+                                data.prevSweating = val >= 39.2;
+                                TemperatureData.syncToClient(player, data);
+                                ctx.getSource().sendSuccess(() -> Component.literal(
+                                        String.format(Locale.US, "Set body temperature to %.1f°C", val)), true);
+                                return 1;
+                            })))
+                    .then(Commands.literal("adapt").requires(src -> src.hasPermission(2))
+                            .then(Commands.argument("value", DoubleArgumentType.doubleArg(-1.0, 1.0)).executes(ctx -> {
+                                ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                double val = DoubleArgumentType.getDouble(ctx, "value");
+                                TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                                data.acclimation = val;
+                                TemperatureData.syncToClient(player, data);
+                                ctx.getSource().sendSuccess(() -> Component.literal(
+                                        String.format(Locale.US, "Set acclimatization to %.2f (-1 cold .. +1 heat)", val)), true);
+                                return 1;
+                            })))
+                    .then(Commands.literal("reset").requires(src -> src.hasPermission(2)).executes(ctx -> {
+                        ServerPlayer player = ctx.getSource().getPlayerOrException();
+                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
+                        data.resetVolatileOnDeath();
+                        data.acclimation = 0.0;
+                        data.graceTicks = 0;
+                        data.corpseRunGrace = false;
+                        TemperatureEffects.updateRefreshedSpeedModifier(player, false);
+                        TemperatureData.syncToClient(player, data);
+                        ctx.getSource().sendSuccess(() -> Component.literal("Reset body temperature & adaptation to neutral."), true);
+                        return 1;
+                    })));
+        }
+    }
+}
