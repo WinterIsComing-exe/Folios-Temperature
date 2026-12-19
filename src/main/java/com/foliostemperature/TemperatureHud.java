@@ -25,7 +25,8 @@ import net.neoforged.neoforge.common.NeoForge;
 import java.util.Locale;
 
 /**
- * Temperature HUD, design "1+4":
+ * Temperature HUD (frameless): player head + one slim vertical bar + text.
+ * Previously design "1+4":
  * one connected 22px-tall frame next to Hotbar slot 9 =
  * [ player head + bottom gradient strip | 5 vertical segments ] + unshadowed text.
  */
@@ -168,83 +169,68 @@ public final class TemperatureHud {
                 : 0x0B0E14;
         int outlineArgb = argb(242, alphaFactor, outlineRgb);
 
-        // 1. Connected frame (rounded corners) + dark background
-        drawFrame(gfx, x0, y0, FRAME_W, FRAME_H, outlineArgb, argb(200, alphaFactor, 0x10151D));
-
-        // 2. Player head (16x16) with shiver + frost/heat glaze
+        // 1. Player head (16x16), no frame, with shiver + frost/heat glaze
         int shake = 0;
         if (displayTemp < 33.5 && ((now / 90_000_000L) % 2 == 0)) {
             shake = ((now / 180_000_000L) % 2 == 0) ? 1 : -1;
         }
-        int hx = x0 + 3 + shake;
-        int hy = y0 + 2;
+        int hx = x0 + shake;
+        int hy = y0 + 3;
         gfx.setColor(1.0f, 1.0f, 1.0f, (float) alphaFactor);
         PlayerFaceRenderer.draw(gfx, mc.player.getSkin(), hx, hy, 16);
         gfx.setColor(1.0f, 1.0f, 1.0f, 1.0f);
 
         double glaze = 30.0 + 22.0 * dangerPulse;
         gfx.fill(hx, hy, hx + 16, hy + 16, argb((int) glaze, alphaFactor, stateRgb));
-        int rim = argb(120, alphaFactor, TemperatureState.lerpRgb(stateRgb, 0xFFFFFF, 0.25));
-        gfx.fill(hx, hy, hx + 16, hy + 1, rim);
-        gfx.fill(hx, hy + 15, hx + 16, hy + 16, rim);
-        gfx.fill(hx, hy + 1, hx + 1, hy + 15, rim);
-        gfx.fill(hx + 15, hy + 1, hx + 16, hy + 15, rim);
 
-        // 3. Gradient strip under the head (zoomed window) + live cursor + target tick
-        int bx = x0 + 3;
-        int by = y0 + 19;
-        gfx.fill(bx - 1, by, bx + 17, by + 2, argb(220, alphaFactor, 0x0A0C10));
-        for (int px = 0; px < 16; px++) {
-            double f = px / 15.0;
-            int rgb = TemperatureState.sampleMasterGradient(Mth.lerp(f, winMin, winMax));
-            gfx.fill(bx + px, by, bx + px + 1, by + 2, argb(240, alphaFactor, rgb));
-        }
+        // 2. One slim vertical bar right next to the head (zoomed window, same height as head)
+        int barX = x0 + 16 + 3;
+        int barTop = hy;
+        int barH = 16;
+        int barW = 3;
+        gfx.fill(barX - 1, barTop - 1, barX + barW + 1, barTop + barH + 1, outlineArgb);
+
         double cursorFrac = Mth.clamp((cursorNorm - winMin) / winSpan, 0.0, 1.0);
-        int tickX = bx + (int) Math.round(cursorFrac * 15.0);
+        int cursorY = barTop + barH - 1 - (int) Math.round(cursorFrac * (barH - 1));
+
+        for (int py = 0; py < barH; py++) {
+            int rowY = barTop + py;
+            double f = 1.0 - py / (double) (barH - 1);
+            int rgb = TemperatureState.sampleMasterGradient(Mth.lerp(f, winMin, winMax));
+            if (rowY > cursorY) {
+                gfx.fill(barX, rowY, barX + barW, rowY + 1, argb(250, alphaFactor, rgb));
+            } else if (rowY < cursorY) {
+                gfx.fill(barX, rowY, barX + barW, rowY + 1,
+                        argb(200, alphaFactor, TemperatureState.lerpRgb(0x1C2533, rgb, 0.26)));
+            } else {
+                gfx.fill(barX, rowY, barX + barW, rowY + 1,
+                        argb(255, alphaFactor, TemperatureState.lerpRgb(rgb, 0xFFFFFF, 0.7)));
+            }
+        }
+        // small pointer notch on the right of the bar
+        gfx.fill(barX + barW + 1, cursorY, barX + barW + 3, cursorY + 1, argb(245, alphaFactor, 0xF2F7FF));
 
         if (TemperatureConfig.CLIENT.showTargetPip.get()) {
             double serverTarget = Double.isFinite(TemperatureData.ClientCache.serverTargetTemp)
                     ? TemperatureData.ClientCache.serverTargetTemp
                     : displayTemp;
             double pipFrac = Mth.clamp((TemperatureState.toNormalized(serverTarget) - winMin) / winSpan, 0.0, 1.0);
-            int pipX = bx + (int) Math.round(pipFrac * 15.0);
-            if (Math.abs(pipX - tickX) >= 2) {
-                gfx.fill(pipX, by, pipX + 1, by + 2, argb(170, alphaFactor, 0xFFFFFF));
-            }
-        }
-        gfx.fill(tickX, y0 + 18, tickX + 1, y0 + 21, argb(255, alphaFactor, 0xF2F7FF));
-
-        // 4. Divider + 5 vertical segments (whole-range level)
-        gfx.fill(x0 + 21, y0 + 1, x0 + 22, y0 + 21, argb(150, alphaFactor, outlineRgb));
-        for (int i = 0; i < 5; i++) {
-            double lo = i / 5.0;
-            double hi = (i + 1) / 5.0;
-            int segTop = y0 + 2 + (4 - i) * 4;
-            int segRgb = TemperatureState.sampleMasterGradient((lo + hi) * 0.5);
-            gfx.fill(x0 + 23, segTop, x0 + 25, segTop + 3,
-                    argb(210, alphaFactor, TemperatureState.lerpRgb(0x1C2533, segRgb, 0.22)));
-            double fill = Mth.clamp((cursorNorm - lo) / (hi - lo), 0.0, 1.0);
-            if (fill > 0.0) {
-                int lit = Math.max(1, (int) Math.round(fill * 3.0));
-                gfx.fill(x0 + 23, segTop + 3 - lit, x0 + 25, segTop + 3, argb(250, alphaFactor, segRgb));
-                if (fill < 1.0) {
-                    // brighter top row on the segment currently being filled
-                    gfx.fill(x0 + 23, segTop + 3 - lit, x0 + 25, segTop + 4 - lit,
-                            argb(255, alphaFactor, TemperatureState.lerpRgb(segRgb, 0xFFFFFF, 0.55)));
-                }
+            int pipY = barTop + barH - 1 - (int) Math.round(pipFrac * (barH - 1));
+            if (Math.abs(pipY - cursorY) >= 2) {
+                gfx.fill(barX, pipY, barX + barW, pipY + 1, argb(170, alphaFactor, 0xFFFFFF));
             }
         }
 
-        // 5. Text to the right of the frame (no shadow)
-        renderReadout(gfx, mc.font, x0 + FRAME_W + 4, y0, state, stateRgb, alphaFactor, bannerActive);
+        // 3. Text right of the bar (no shadow)
+        renderReadout(gfx, mc.font, barX + barW + 6, y0, state, stateRgb, alphaFactor, bannerActive);
 
-        // 6. Compact buff pips above the frame
+        // 6. Effect icons (real debuffs/buffs) + one-line explanation above the head
         if (TemperatureConfig.CLIENT.showBuffBadges.get()) {
-            renderPips(gfx, x0, y0 - 7, alphaFactor);
+            renderEffects(gfx, mc.font, x0, y0 - 12, state, stateRgb, alphaFactor);
         }
 
         // 7. Whisper line above everything
-        renderWhisper(gfx, mc.font, sw, x0, y0 - 18, now);
+        renderWhisper(gfx, mc.font, sw, x0, y0 - 24, now);
     }
 
     // ==================== TEXT ====================
@@ -276,69 +262,118 @@ public final class TemperatureHud {
         gfx.drawString(font, text, wx, y, argb(255, fade, activeWhisperColorRgb), false);
     }
 
-    // ==================== BUFF PIPS (5x5) ====================
-    private static void renderPips(GuiGraphics gfx, int startX, int y, double alpha) {
-        int x = startX;
-        int shown = 0;
+    // ==================== EFFECT ICONS (9x9, vanilla effect sprites) ====================
+    private static final ResourceLocation SPR_SLOW = fx("slowness");
+    private static final ResourceLocation SPR_WEAK = fx("weakness");
+    private static final ResourceLocation SPR_HUNGER = fx("hunger");
+    private static final ResourceLocation SPR_REGEN = fx("regeneration");
+    private static final ResourceLocation SPR_FIRE = fx("fire_resistance");
+    private static final ResourceLocation SPR_CONDUIT = fx("conduit_power");
+    private static final ResourceLocation SPR_RESIST = fx("resistance");
+    private static final ResourceLocation SPR_NAUSEA = fx("nausea");
+    private static final ResourceLocation SPR_SAT = fx("saturation");
+    private static final ResourceLocation SPR_WATER = fx("water_breathing");
 
-        int envId = TemperatureData.ClientCache.envBadgeId;
-        if (envId > 0) {
-            drawPip(gfx, x, y, envColor(envId), -1.0, alpha);
-            x += 6;
-            shown++;
+    private static ResourceLocation fx(String name) {
+        return ResourceLocation.withDefaultNamespace("mob_effect/" + name);
+    }
+
+    private static final int DEBUFF_UNDERLINE = 0xE0524A;
+
+    /**
+     * Debuffs come from the same rules as TemperatureEffects.applyEffects (server):
+     *  - stage <= SHIVERING (not warming up / no rainy hearth): extra hunger
+     *  - stage <= HYPOTHERMIA: Slowness I
+     *  - stage >= SWEATING (not cooling down): extra hunger (+thirst with Thirst Was Taken)
+     *  - stage >= HEAT_EXHAUSTION: Weakness I
+     *  - body temp < 32.8 or >= 40.8: healing halved
+     * The explanation line is the server's own effectHintKey.
+     */
+    private static void renderEffects(GuiGraphics gfx, Font font, int startX, int y, TemperatureState state,
+                                      int stateRgb, double alpha) {
+        int ord = state.ordinal();
+        int x = startX;
+        boolean anyDebuff = false;
+
+        boolean warming = TemperatureData.ClientCache.serverTargetTemp >= 36.2
+                && TemperatureData.ClientCache.ratePerSec > 0.02;
+        boolean cooling = TemperatureData.ClientCache.serverTargetTemp <= 37.8
+                && TemperatureData.ClientCache.ratePerSec < -0.02;
+        int comfort = TemperatureData.ClientCache.comfortType;
+
+        // ---- Debuffs ----
+        if (ord <= TemperatureState.HYPOTHERMIA.ordinal()) {
+            x = effIcon(gfx, x, y, SPR_SLOW, 0xFFFFFF, alpha, DEBUFF_UNDERLINE, -1.0);
+            anyDebuff = true;
+        }
+        boolean coldHunger = ord <= TemperatureState.SHIVERING.ordinal() && !warming && comfort != 3 && comfort != 4;
+        boolean heatHunger = ord >= TemperatureState.SWEATING.ordinal() && !cooling;
+        if (coldHunger || heatHunger) {
+            x = effIcon(gfx, x, y, SPR_HUNGER, 0xFFFFFF, alpha, DEBUFF_UNDERLINE, -1.0);
+            anyDebuff = true;
+        }
+        if (ord >= TemperatureState.HEAT_EXHAUSTION.ordinal()) {
+            x = effIcon(gfx, x, y, SPR_WEAK, 0xFFFFFF, alpha, DEBUFF_UNDERLINE, -1.0);
+            anyDebuff = true;
+        }
+        if (displayTemp < 32.8 || displayTemp >= 40.8) {
+            // healing halved: regeneration icon tinted red
+            x = effIcon(gfx, x, y, SPR_REGEN, 0xFF6A6A, alpha, DEBUFF_UNDERLINE, -1.0);
+            anyDebuff = true;
         }
 
-        int comfort = TemperatureData.ClientCache.comfortType;
+        // ---- Buffs (timed ones show a countdown underline) ----
         int comfortTicks = TemperatureData.ClientCache.comfortTicks;
         int comfortMax = Math.max(1, TemperatureData.ClientCache.comfortMaxTicks);
         if (comfort > 0 && comfortTicks > 0) {
-            int rgb = comfort == 1 ? 0xF2A84B : comfort == 2 ? 0x4CE8D0 : comfort == 4 ? 0x9BD8FF : 0xE8B568;
-            drawPip(gfx, x, y, rgb, comfortTicks / (double) comfortMax, alpha);
-            x += 6;
-            shown++;
-        } else if (TemperatureData.ClientCache.bedWarmthTicks > 0) {
-            drawPip(gfx, x, y, 0xE8A29C, TemperatureData.ClientCache.bedWarmthTicks / 500.0, alpha);
-            x += 6;
-            shown++;
+            ResourceLocation spr = comfort == 2 ? SPR_WATER : SPR_REGEN; // Fresh vs Hearth/Cozy
+            int bar = comfort == 1 ? 0xF2A84B : comfort == 2 ? 0x4CE8D0 : comfort == 4 ? 0x9BD8FF : 0xE8B568;
+            x = effIcon(gfx, x, y, spr, 0xFFFFFF, alpha, bar, comfortTicks / (double) comfortMax);
         }
-
+        if (TemperatureData.ClientCache.bedWarmthTicks > 0) {
+            x = effIcon(gfx, x, y, SPR_RESIST, 0xFFFFFF, alpha, 0xE8A29C,
+                    TemperatureData.ClientCache.bedWarmthTicks / 500.0);
+        }
         if (TemperatureData.ClientCache.stuffyLevel > 55) {
-            drawPip(gfx, x, y, 0xB8C2CC, (TemperatureData.ClientCache.stuffyLevel - 55) / 45.0, alpha);
-            x += 6;
-        } else if (TemperatureData.ClientCache.fireResActive && displayTemp >= 37.6) {
-            drawPip(gfx, x, y, 0xFF8A2A, -1.0, alpha);
-            x += 6;
-        } else if (TemperatureData.ClientCache.conduitActive) {
-            drawPip(gfx, x, y, 0x5CE0FF, -1.0, alpha);
-            x += 6;
-        } else if (TemperatureData.ClientCache.foodBuffKind > 0 && TemperatureData.ClientCache.foodBuffTicks > 0) {
+            x = effIcon(gfx, x, y, SPR_NAUSEA, 0xFFFFFF, alpha, 0xB8C2CC,
+                    (TemperatureData.ClientCache.stuffyLevel - 55) / 45.0);
+            anyDebuff = true;
+        }
+        if (TemperatureData.ClientCache.fireResActive && displayTemp >= 37.6) {
+            x = effIcon(gfx, x, y, SPR_FIRE, 0xFFFFFF, alpha, 0xF2C84B, -1.0);
+        }
+        if (TemperatureData.ClientCache.conduitActive) {
+            x = effIcon(gfx, x, y, SPR_CONDUIT, 0xFFFFFF, alpha, 0x5CE0FF, -1.0);
+        }
+        if (TemperatureData.ClientCache.foodBuffKind > 0 && TemperatureData.ClientCache.foodBuffTicks > 0) {
             int kind = TemperatureData.ClientCache.foodBuffKind;
             int maxT = Math.max(1, TemperatureData.ClientCache.foodBuffMaxTicks);
-            int rgb = (kind == 2 || kind == 5) ? 0x5CE0FF : (kind == 4 ? 0xF05A3E : 0xF0B25A);
-            drawPip(gfx, x, y, rgb, TemperatureData.ClientCache.foodBuffTicks / (double) maxT, alpha);
+            int bar = (kind == 2 || kind == 5) ? 0x5CE0FF : (kind == 4 ? 0xF05A3E : 0xF0B25A);
+            x = effIcon(gfx, x, y, SPR_SAT, 0xFFFFFF, alpha, bar,
+                    TemperatureData.ClientCache.foodBuffTicks / (double) maxT);
+        }
+
+        // ---- One-line explanation (server's own hint) ----
+        String key = TemperatureData.ClientCache.effectHintKey;
+        if (x > startX && key != null && !key.isEmpty()) {
+            int rgb = anyDebuff ? TemperatureState.lerpRgb(stateRgb, 0xFFFFFF, 0.25) : 0xC6D2E0;
+            gfx.drawString(font, Component.translatable(key), x + 2, y + 1, argb(255, alpha, rgb), false);
         }
     }
 
-    private static int envColor(int envId) {
-        return switch (envId) {
-            case 1 -> 0xFF6A1F; // lava
-            case 2 -> 0x4C9CFF; // water
-            case 3 -> 0xC6D2E0; // wind
-            case 4 -> 0x6CD06C; // foliage
-            case 5 -> 0x8A8F99; // cave
-            case 6 -> 0xE8B568; // shelter
-            case 7 -> 0xC83C3C; // nether
-            case 8 -> 0xB070E0; // end
-            default -> 0xD2DCE8;
-        };
-    }
-
-    /** 5x5 pip; frac < 0 means "always full", otherwise fills 3 inner rows from the bottom. */
-    private static void drawPip(GuiGraphics gfx, int x, int y, int rgb, double frac, double a) {
-        gfx.fill(x, y, x + 5, y + 5, argb(235, a, 0x0D0F14));
-        gfx.fill(x + 1, y + 1, x + 4, y + 4, argb(200, a, 0x161B24));
-        int rows = frac < 0.0 ? 3 : Math.max(1, (int) Math.ceil(Mth.clamp(frac, 0.0, 1.0) * 3.0));
-        gfx.fill(x + 1, y + 4 - rows, x + 4, y + 4, argb(250, a, rgb));
+    /** 9x9 effect sprite + 1px underline (full = permanent, partial = time left). Returns next x. */
+    private static int effIcon(GuiGraphics gfx, int x, int y, ResourceLocation sprite, int tintRgb,
+                               double alpha, int underRgb, double frac) {
+        float r = ((tintRgb >> 16) & 0xFF) / 255.0f;
+        float g = ((tintRgb >> 8) & 0xFF) / 255.0f;
+        float b = (tintRgb & 0xFF) / 255.0f;
+        gfx.setColor(r, g, b, (float) alpha);
+        gfx.blitSprite(sprite, x, y, 9, 9);
+        gfx.setColor(1.0f, 1.0f, 1.0f, 1.0f);
+        int w = frac < 0.0 ? 9 : Math.max(1, (int) Math.ceil(Mth.clamp(frac, 0.0, 1.0) * 9.0));
+        gfx.fill(x, y + 9, x + 9, y + 10, argb(160, alpha, 0x0A0C10));
+        gfx.fill(x, y + 9, x + w, y + 10, argb(240, alpha, underRgb));
+        return x + 11;
     }
 
     // ==================== HELPERS ====================
