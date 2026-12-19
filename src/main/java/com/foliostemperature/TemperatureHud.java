@@ -1,8 +1,10 @@
 package com.foliostemperature;
 
+import com.foliostemperature.FoliosTemperature.ItemTempTag;
 import com.foliostemperature.FoliosTemperature.TemperatureConfig;
 import com.foliostemperature.FoliosTemperature.TemperatureData;
 import com.foliostemperature.FoliosTemperature.TemperatureState;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -21,6 +23,7 @@ import net.neoforged.neoforge.client.gui.ConfigurationScreen;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.entity.player.ItemTooltipEvent;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,24 +33,24 @@ import java.util.Locale;
  * Clean hotbar-adjacent temperature HUD (18px tall, centered inside 22px Hotbar):
  *   [16x16 expressive Avatar]   [Cold|Hot]   37.1°C  (↑/↓ only when fast)
  *                                            Quiet Indoors  (small 0.72f)
- * Above (compact 0.68f, only when active): icon + value chips & whispers.
+ * Above (compact 0.68f, only when active): localized icon + metric chips & whispers.
  */
 @EventBusSubscriber(modid = FoliosTemperature.MODID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.MOD)
 public final class TemperatureHud {
-    private static final int FACE_SIZE = 16;   // native 2x skin texels
-    private static final int AVATAR_BOX = 18;  // 16x16 face + 1px soft rim
+    private static final int FACE_SIZE = 16;
+    private static final int AVATAR_BOX = 18;
     private static final int GAP_AVATAR_BARS = 3;
-    private static final int LINE_OUTER_W = 4; // 1px soft rim + 2px fill + 1px soft rim
+    private static final int LINE_OUTER_W = 4;
     private static final int LINE_GAP = 1;
-    private static final int BARS_H = 18;      // matches Avatar height exactly (16px inner)
+    private static final int BARS_H = 18;
     private static final int BAR_INNER_H = 16;
     private static final int GAP_BARS_TEXT = 5;
 
     private static final float DESC_SCALE = 0.72f;
     private static final float CHIP_SCALE = 0.68f;
     private static final float WHISPER_SCALE = 0.68f;
-    private static final double SIGNIFICANT_RATE = 0.10; // hide arrow on gentle drift
-    private static final double URGENT_RATE = 0.25;      // double-chevron when plunging/spiking
+    private static final double SIGNIFICANT_RATE = 0.10;
+    private static final double URGENT_RATE = 0.25;
 
     private static double displayTemp = TemperatureState.NEUTRAL_C;
     private static long lastFrameNanos = 0L;
@@ -64,6 +67,7 @@ public final class TemperatureHud {
         container.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
         NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut e) -> resetClientState());
         NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingIn e) -> resetClientState());
+        NeoForge.EVENT_BUS.addListener(TemperatureHud::onItemTooltip);
     }
 
     private static void resetClientState() {
@@ -77,6 +81,26 @@ public final class TemperatureHud {
         activeWhisperColorRgb = 0xDCE4EC;
         activeWhisperStartNanos = 0L;
         activeWhisperPriority = false;
+    }
+
+    private static void onItemTooltip(ItemTooltipEvent event) {
+        if (!TemperatureConfig.CLIENT.enableItemTooltips.get()) return;
+        if (TemperatureData.ClientCache.received && !TemperatureData.ClientCache.serverModEnabled) return;
+        ItemTempTag tag = FoliosTemperature.classifyItemTag(event.getItemStack());
+        if (tag == ItemTempTag.NONE) return;
+
+        Component line = switch (tag) {
+            case WARMING -> Component.translatable("foliostemperature.tooltip.warming").withStyle(ChatFormatting.GOLD);
+            case COOLING -> Component.translatable("foliostemperature.tooltip.cooling").withStyle(ChatFormatting.AQUA);
+            case SPICY -> Component.translatable("foliostemperature.tooltip.spicy").withStyle(ChatFormatting.RED);
+            case ALCOHOL -> Component.translatable("foliostemperature.tooltip.alcohol").withStyle(ChatFormatting.YELLOW);
+            case INSULATED -> Component.translatable("foliostemperature.tooltip.insulated").withStyle(ChatFormatting.GREEN);
+            case HEAT_TRAPPING -> Component.translatable("foliostemperature.tooltip.heat_trapping").withStyle(ChatFormatting.GRAY);
+            case POCKET_WARMER -> Component.translatable("foliostemperature.tooltip.pocket_warmer").withStyle(ChatFormatting.GOLD);
+            case COOL_PACK -> Component.translatable("foliostemperature.tooltip.cool_pack").withStyle(ChatFormatting.AQUA);
+            default -> null;
+        };
+        if (line != null) event.getToolTip().add(line);
     }
 
     @SubscribeEvent
@@ -99,7 +123,6 @@ public final class TemperatureHud {
         double dt = lastFrameNanos == 0L ? 0.016 : Mth.clamp((now - lastFrameNanos) / 1_000_000_000.0, 0.001, 0.1);
         lastFrameNanos = now;
 
-        // ---- Incoming whispers ----
         long seq = TemperatureData.ClientCache.whisperSeq;
         if (seq != lastSeenWhisperSeq) {
             lastSeenWhisperSeq = seq;
@@ -112,7 +135,6 @@ public final class TemperatureHud {
             }
         }
 
-        // ---- Server-lag-immune interpolation ----
         double targetServerTemp = TemperatureData.ClientCache.serverBodyTemp;
         if (!Double.isFinite(targetServerTemp)) targetServerTemp = TemperatureState.NEUTRAL_C;
         if (!Double.isFinite(displayTemp)) displayTemp = TemperatureState.NEUTRAL_C;
@@ -142,7 +164,7 @@ public final class TemperatureHud {
 
         double alphaFactor = 1.0;
         double dangerPulse = 0.0;
-        if (state.isDangerPulse()) {
+        if (state.isDangerPulse() || TemperatureData.ClientCache.shockTicks > 0) {
             dangerPulse = 0.5 + 0.5 * Math.sin(now / 150_000_000.0);
             alphaFactor = 0.88 + 0.12 * dangerPulse;
         } else if (TemperatureConfig.CLIENT.fadeWhenBalanced.get()
@@ -156,7 +178,6 @@ public final class TemperatureHud {
         int xOff = TemperatureConfig.CLIENT.hudXOffset.get();
         int yOff = TemperatureConfig.CLIENT.hudYOffset.get();
 
-        // Centered vertically inside the 22px Hotbar band (sh-20 .. sh-2)
         int avatarX = (sw / 2) + 91 + 6 + xOff;
         int baseY = sh - BARS_H - 2 + yOff;
         int barsX = avatarX + AVATAR_BOX + GAP_AVATAR_BARS;
@@ -171,21 +192,21 @@ public final class TemperatureHud {
                 || scenario.equals("On Fire") || scenario.equals("In Lava") || scenario.equals("Scorching Lava");
 
         // 1. Standalone expressive Avatar
-        renderAvatar(gfx, mc, avatarX, baseY, state, stateRgb, dangerPulse, alphaFactor, burningNow, now);
+        renderAvatar(gfx, mc, avatarX, baseY, state, stateRgb, dangerPulse, alphaFactor, burningNow, scenario, now);
 
-        // 2. Twin slim Cold (blue) / Hot (red) Minecraft bars
+        // 2. Twin slim Cold (blue) / Hot (red) bars
         renderTwinBars(gfx, barsX, baseY, serverGoal, state, dangerPulse, alphaFactor);
 
-        // 3. Big crisp Celsius + conditional arrow + small neat description
+        // 3. Big crisp Celsius + conditional arrow + small description
         renderReadout(gfx, mc.font, textX, baseY, state, stateRgb, rate, alphaFactor, bannerActive, isExtreme, scenario);
 
-        // 4. Compact icon + value chips above the HUD
+        // 4. Compact localized icon + metric chips
         int chipRows = 0;
         if (TemperatureConfig.CLIENT.showBuffBadges.get()) {
             chipRows = renderStatusChips(gfx, mc.font, avatarX, baseY - 9, state, serverGoal, rate, scenario, alphaFactor);
         }
 
-        // 5. Compact whisper line neatly above chips (avoids Hunger bar overlap)
+        // 5. Compact whisper line neatly above chips
         int whisperY = chipRows > 0 ? baseY - 18 : baseY - 9;
         renderWhisper(gfx, mc.font, sw, avatarX, whisperY, now);
     }
@@ -193,21 +214,32 @@ public final class TemperatureHud {
     // ==================== 1. EXPRESSIVE AVATAR ====================
     private static void renderAvatar(GuiGraphics gfx, Minecraft mc, int ax, int ay,
                                      TemperatureState state, int stateRgb, double dangerPulse,
-                                     double alpha, boolean burningNow, long now) {
+                                     double alpha, boolean burningNow, String scenario, long now) {
+        boolean expr = TemperatureConfig.CLIENT.enableAvatarExpressions.get();
         int shake = 0;
-        if (displayTemp < 33.8 && ((now / 85_000_000L) % 2 == 0)) {
+        if (expr && displayTemp < 33.8 && ((now / 85_000_000L) % 2 == 0)) {
             shake = ((now / 170_000_000L) % 2 == 0) ? 1 : -1;
         }
         int x = ax + shake;
         int y = ay;
 
-        // Subtle soft translucent rim (no heavy black frame)
-        int rimRgb = burningNow
-                ? TemperatureState.lerpRgb(0x6E2010, 0xFF8C2A, 0.55 + 0.45 * Math.sin(now / 95_000_000.0))
-                : (state.isDangerPulse()
-                ? TemperatureState.lerpRgb(0x26303E, stateRgb, 0.55 + 0.35 * dangerPulse)
-                : (!state.isComfortable() ? TemperatureState.lerpRgb(0x26303E, stateRgb, 0.35) : 0x26303E));
-        int rimCol = argb(state.isComfortable() ? 150 : 205, alpha, rimRgb);
+        int rimRgb;
+        if (burningNow) {
+            rimRgb = TemperatureState.lerpRgb(0x6E2010, 0xFF8C2A, 0.55 + 0.45 * Math.sin(now / 95_000_000.0));
+        } else if (TemperatureData.ClientCache.shockTicks > 0) {
+            int shockRgb = TemperatureData.ClientCache.shockSign < 0 ? 0x62C8FF : 0xFF7B38;
+            rimRgb = TemperatureState.lerpRgb(0x26303E, shockRgb, 0.5 + 0.5 * dangerPulse);
+        } else if (state.isDangerPulse()) {
+            rimRgb = TemperatureState.lerpRgb(0x26303E, stateRgb, 0.55 + 0.35 * dangerPulse);
+        } else if (!state.isComfortable()) {
+            rimRgb = TemperatureState.lerpRgb(0x26303E, stateRgb, 0.35);
+        } else if (TemperatureData.ClientCache.comfortStreakActive) {
+            rimRgb = TemperatureState.lerpRgb(0x26303E, 0x68D88A, 0.35);
+        } else {
+            rimRgb = 0x26303E;
+        }
+
+        int rimCol = argb(state.isComfortable() && TemperatureData.ClientCache.shockTicks == 0 ? 155 : 210, alpha, rimRgb);
         gfx.fill(x + 1, y, x + AVATAR_BOX - 1, y + 1, rimCol);
         gfx.fill(x + 1, y + AVATAR_BOX - 1, x + AVATAR_BOX - 1, y + AVATAR_BOX, rimCol);
         gfx.fill(x, y + 1, x + 1, y + AVATAR_BOX - 1, rimCol);
@@ -219,7 +251,9 @@ public final class TemperatureHud {
         PlayerFaceRenderer.draw(gfx, mc.player.getSkin(), fx, fy, FACE_SIZE);
         gfx.setColor(1.0f, 1.0f, 1.0f, 1.0f);
 
-        // Light skin wash only at extremes
+        if (!expr) return;
+
+        // 1. Light tint wash only at real cold/heat stress
         if (burningNow) {
             int heatWash = (int) (30 + 22 * Math.sin(now / 90_000_000.0));
             gfx.fill(fx, fy, fx + FACE_SIZE, fy + FACE_SIZE, argb(heatWash, alpha, 0xFF5A18));
@@ -231,7 +265,14 @@ public final class TemperatureHud {
             gfx.fill(fx, fy, fx + FACE_SIZE, fy + FACE_SIZE, argb((int) (16 + 24 * hotFrac + 10 * dangerPulse), alpha, 0xFF4B2B));
         }
 
-        // Frost corner crystals when chilly/freezing
+        // 2. Warm rosy blush pixels at Warm/Hot
+        if (displayTemp >= 38.2 && displayTemp < 41.0 && !burningNow) {
+            int blushA = (int) Mth.clamp((displayTemp - 38.2) * 35.0, 35.0, 110.0);
+            gfx.fill(fx + 2, fy + 10, fx + 4, fy + 11, argb(blushA, alpha, 0xFF6B6B));
+            gfx.fill(fx + 12, fy + 10, fx + 14, fy + 11, argb(blushA, alpha, 0xFF6B6B));
+        }
+
+        // 3. Frost corners + subtle icy lip tint when freezing
         if (displayTemp < 36.0) {
             double frost = Mth.clamp((36.0 - displayTemp) / 5.0, 0.0, 1.0);
             int frostCol = argb((int) (115 + 120 * frost), alpha, 0xDCF5FF);
@@ -250,9 +291,12 @@ public final class TemperatureHud {
                 gfx.fill(fx + 14, fy + 15, fx + 15, fy + 16, frostDim);
                 gfx.fill(fx + 15, fy + 14, fx + 16, fy + 15, frostDim);
             }
+            if (displayTemp < 32.8) {
+                gfx.fill(fx + 6, fy + 12, fx + 10, fy + 13, argb((int) (80 + 70 * frost), alpha, 0x9AD8FF));
+            }
         }
 
-        // Animated breath puff when shivering / freezing
+        // 4. Animated frost breath puff
         if (displayTemp < 34.8) {
             int phase = (int) ((now / 360_000_000L) % 6);
             if (phase < 4) {
@@ -266,8 +310,9 @@ public final class TemperatureHud {
             }
         }
 
-        // Animated sliding sweat droplet when sweating / overheating
-        if (displayTemp >= 39.0) {
+        // 5. Animated sweat droplets (heat-adapted starts slightly earlier!)
+        double sweatStart = TemperatureData.ClientCache.acclimation > 0.35 ? 38.85 : 39.0;
+        if (displayTemp >= sweatStart) {
             int step = (int) ((now / (displayTemp >= 40.5 ? 210_000_000L : 310_000_000L)) % 6);
             int dy = Math.min(step, 4);
             int dropAlpha = step >= 5 ? 90 : 235;
@@ -284,7 +329,7 @@ public final class TemperatureHud {
             }
         }
 
-        // Mini flame wisps when actually burning / in lava
+        // 6. Flames when burning / rising ember at Heatstroke
         if (burningNow) {
             int f1 = (int) ((now / 120_000_000L) % 3);
             int f2 = (int) (((now / 100_000_000L) + 1) % 3);
@@ -296,19 +341,68 @@ public final class TemperatureHud {
                     argb(200 - rise * 35, alpha, 0xFFB84D));
         }
 
-        // Subtle wet sheen dots along bottom edge
+        // 7. Rising white steam wisps while Steam Drying!
+        if (scenario.equals("Steam Drying") || (TemperatureData.ClientCache.wetness > 0.25 && displayTemp >= 39.2)) {
+            int st = (int) ((now / 280_000_000L) % 5);
+            int sa = 185 - st * 32;
+            if (sa > 30) {
+                gfx.fill(fx + 4 + (st % 2), fy - Math.min(st, 2), fx + 6 + (st % 2), fy + 1 - Math.min(st, 2),
+                        argb(sa, alpha, 0xEEF6FF));
+                int st2 = (st + 2) % 5;
+                int sa2 = 170 - st2 * 30;
+                if (sa2 > 30) {
+                    gfx.fill(fx + 10, fy - Math.min(st2, 2), fx + 12, fy + 1 - Math.min(st2, 2),
+                            argb(sa2, alpha, 0xDCEEFD));
+                }
+            }
+        }
+
+        // 8. Raindrops tapping top edge / drifting snowflakes landing on hair
+        if (TemperatureData.ClientCache.inRain) {
+            int rp = (int) ((now / 180_000_000L) % 4);
+            int rx = fx + 2 + rp * 4;
+            gfx.fill(rx, fy, rx + 1, fy + 2, argb(200, alpha, 0x76C4FF));
+        } else if (TemperatureData.ClientCache.inSnow) {
+            int sp = (int) ((now / 420_000_000L) % 4);
+            gfx.fill(fx + 2 + sp * 3, fy, fx + 3 + sp * 3, fy + 1, argb(225, alpha, 0xF4FAFF));
+            gfx.fill(fx + 13 - sp * 3, fy + 1, fx + 14 - sp * 3, fy + 2, argb(190, alpha, 0xDCEEFF));
+        }
+
+        // 9. Wet bottom sheen beads
         if (TemperatureData.ClientCache.wetness > 0.25 && displayTemp < 39.0) {
             int wb = (int) ((now / 420_000_000L) % 2);
             gfx.fill(fx + 2, fy + 14 + wb, fx + 3, fy + 15 + wb, argb(205, alpha, 0x62C2FF));
             gfx.fill(fx + 12, fy + 15 - wb, fx + 13, fy + 16 - wb, argb(205, alpha, 0x48A6F5));
         }
 
-        // Delicate comfort sparkle in top-left corner
+        // 10. Food/Drink micro expressions: Spicy ember / Iced twinkle
+        int foodKind = TemperatureData.ClientCache.foodBuffKind;
+        if (foodKind == 4 && TemperatureData.ClientCache.foodBuffTicks > 0) {
+            int em = (int) ((now / 200_000_000L) % 3);
+            gfx.fill(fx + 11 + em, fy + 12 - em, fx + 12 + em, fy + 13 - em, argb(230 - em * 50, alpha, 0xFF7B2E));
+        } else if ((foodKind == 2 || foodKind == 5) && TemperatureData.ClientCache.foodBuffTicks > 0) {
+            int tw = (int) (120 + 110 * (0.5 + 0.5 * Math.sin(now / 280_000_000.0)));
+            gfx.fill(fx + 12, fy + 11, fx + 13, fy + 12, argb(tw, alpha, 0x8AF4FF));
+        }
+
+        // 11. Tipsy sparkle (alcohol vasodilation)
+        if (TemperatureData.ClientCache.alcoholTicks > 0) {
+            int tp = (int) ((now / 300_000_000L) % 2);
+            gfx.fill(fx + 2, fy + 2 + tp, fx + 3, fy + 3 + tp, argb(190, alpha, 0xE6A2FF));
+        }
+
+        // 12. Cozy corner sparkle (Bed Warmth / Hearth / Refreshed / Thriving)
         int comfort = TemperatureData.ClientCache.comfortType;
-        if (comfort > 0 && TemperatureData.ClientCache.comfortTicks > 0 && !burningNow && !state.isDangerPulse()) {
-            int pulse = (int) (130 + 90 * (0.5 + 0.5 * Math.sin(now / 380_000_000.0)));
-            int spRgb = (comfort == 2) ? 0x6EF2DF : (comfort == 4 ? 0xB8E6FF : 0xFFD478);
-            gfx.fill(fx + 1, fy + 1, fx + 2, fy + 2, argb(pulse, alpha, spRgb));
+        if (!burningNow && !state.isDangerPulse()) {
+            if (comfort > 0 && TemperatureData.ClientCache.comfortTicks > 0) {
+                int pulse = (int) (130 + 90 * (0.5 + 0.5 * Math.sin(now / 380_000_000.0)));
+                int spRgb = (comfort == 2) ? 0x6EF2DF : (comfort == 4 ? 0xB8E6FF : 0xFFD478);
+                gfx.fill(fx + 1, fy + 1, fx + 2, fy + 2, argb(pulse, alpha, spRgb));
+            } else if (TemperatureData.ClientCache.bedWarmthTicks > 0 || TemperatureData.ClientCache.comfortStreakActive) {
+                int pulse = (int) (110 + 80 * (0.5 + 0.5 * Math.sin(now / 520_000_000.0)));
+                int spRgb = TemperatureData.ClientCache.bedWarmthTicks > 0 ? 0xF5C29E : 0x7CE89A;
+                gfx.fill(fx + 1, fy + 1, fx + 2, fy + 2, argb(pulse, alpha, spRgb));
+            }
         }
     }
 
@@ -338,11 +432,9 @@ public final class TemperatureHud {
         int hotBorder = argb(hotDanger ? 215 : 155, alpha,
                 hotDanger ? TemperatureState.lerpRgb(0x36201B, 0xFF5A42, 0.55 * dangerPulse) : 0x2E1E1B);
 
-        // Soft translucent thin frames (rounded corners omitted)
         drawThinSlot(gfx, coldX, by, LINE_OUTER_W, BARS_H, coldBorder, argb(170, alpha, 0x101A26));
         drawThinSlot(gfx, hotX, by, LINE_OUTER_W, BARS_H, hotBorder, argb(170, alpha, 0x1E1311));
 
-        // Left bar: Cold fill (rises bottom -> top in teal -> blue -> cyan -> frost)
         if (displayTemp < 36.85) {
             int lit = Math.max(1, (int) Math.round(coldFrac * BAR_INNER_H));
             for (int r = 0; r < lit; r++) {
@@ -353,11 +445,9 @@ public final class TemperatureHud {
                 gfx.fill(coldX + 1, py, coldX + 3, py + 1, argb(250, alpha, colRgb));
             }
         } else if (isBalanced) {
-            // Calm emerald resting dot when comfortably balanced
             gfx.fill(coldX + 1, by + BARS_H - 3, coldX + 3, by + BARS_H - 1, argb(225, alpha, 0x3AD46B));
         }
 
-        // Right bar: Hot fill (rises bottom -> top in lime-yellow -> amber -> orange -> crimson)
         if (displayTemp > 37.15) {
             int lit = Math.max(1, (int) Math.round(hotFrac * BAR_INNER_H));
             for (int r = 0; r < lit; r++) {
@@ -371,7 +461,6 @@ public final class TemperatureHud {
             gfx.fill(hotX + 1, by + BARS_H - 3, hotX + 3, by + BARS_H - 1, argb(225, alpha, 0x3AD46B));
         }
 
-        // Optional subtle target tick inside the active column when drifting noticeably
         if (TemperatureConfig.CLIENT.showTargetPip.get() && Math.abs(serverGoal - displayTemp) >= 0.4) {
             if (serverGoal < 36.6) {
                 double gf = Mth.clamp((TemperatureState.NEUTRAL_C - serverGoal)
@@ -415,13 +504,11 @@ public final class TemperatureHud {
 
         if (TemperatureConfig.CLIENT.showCelsius.get()) {
             String temp = String.format(Locale.ROOT, "%.1f\u00B0C", displayTemp);
-            // Pure crisp white when comfortable; softly tinted toward state color when outside comfort
             int tempRgb = state.isComfortable()
                     ? 0xFFFFFF
                     : TemperatureState.lerpRgb(0xFFFFFF, stateRgb, isExtreme ? 0.50 : 0.28);
             drawSoftText(gfx, font, temp, tx, nextY, tempRgb, alpha);
 
-            // Clean arrow ONLY when drift is actually significant (|rate| >= 0.10°C/s)
             if (TemperatureConfig.CLIENT.showTrendArrow.get() && Math.abs(rate) >= SIGNIFICANT_RATE) {
                 boolean rising = rate > 0.0;
                 boolean urgent = Math.abs(rate) >= URGENT_RATE;
@@ -434,7 +521,6 @@ public final class TemperatureHud {
             nextY = baseY + 11;
         }
 
-        // Description strictly smaller (0.72f) to keep Screenshot 1's clean hierarchy
         boolean showStage = isExtreme || banner || TemperatureConfig.CLIENT.alwaysShowStageName.get();
         boolean hasScenario = TemperatureConfig.CLIENT.showScenarioTag.get() && !scenario.isEmpty();
 
@@ -455,7 +541,6 @@ public final class TemperatureHud {
         gfx.pose().popPose();
     }
 
-    /** Crisp 5x5 vertical arrow (single or stacked double chevron when shifting fast). */
     private static void drawArrow(GuiGraphics gfx, int x, int y, boolean up, boolean urgent, int rgb, double alpha) {
         String[] mask = up
                 ? (urgent ? ICON_UP_DOUBLE : ICON_UP_ARROW)
@@ -464,65 +549,123 @@ public final class TemperatureHud {
         drawMask(gfx, x, y, mask, argb(245, alpha, rgb));
     }
 
-    // ==================== 4. COMPACT ICON + VALUE CHIPS (0.68f) ====================
-    private record StatusChip(String[] icon, int iconRgb, int accentRgb, String label) {}
+    // ==================== 4. LOCALIZED ICON + METRIC CHIPS (0.68f) ====================
+    private record StatusChip(String[] icon, int iconRgb, int accentRgb, String text) {}
+
+    private static String tr(String key) {
+        return Component.translatable("foliostemperature.chip." + key).getString();
+    }
 
     private static int renderStatusChips(GuiGraphics gfx, Font font, int startX, int y,
                                          TemperatureState state, double serverGoal, double rate,
                                          String scenario, double alpha) {
-        List<StatusChip> chips = new ArrayList<>(4);
+        List<StatusChip> chips = new ArrayList<>(5);
+        boolean exact = TemperatureConfig.CLIENT.enableExactDrainMetrics.get();
         boolean activelyWarming = serverGoal >= 36.2 && rate > 0.02;
         boolean activelyCooling = serverGoal <= 37.8 && rate < -0.02;
         int comfort = TemperatureData.ClientCache.comfortType;
         boolean cozyHearth = (comfort == 3 || comfort == 4) && TemperatureData.ClientCache.comfortTicks > 0;
+        double acclim = TemperatureData.ClientCache.acclimation;
+        double sweatStart = acclim > 0.35 ? 38.85 : 39.2;
 
-        if (state == TemperatureState.CRITICAL_HYPOTHERMIA
-                || (state == TemperatureState.CRITICAL_HYPERTHERMIA && !TemperatureData.ClientCache.fireResActive)) {
-            chips.add(new StatusChip(ICON_HEART, 0xFF4C5E, 0xFFB0B8, "Hurt"));
+        // 1. Critical danger & shock
+        if (TemperatureData.ClientCache.periodicDamageEnabled
+                && (state == TemperatureState.CRITICAL_HYPOTHERMIA
+                || (state == TemperatureState.CRITICAL_HYPERTHERMIA && !TemperatureData.ClientCache.fireResActive))) {
+            chips.add(new StatusChip(ICON_HEART, 0xFF4C5E, 0xFFB0B8, tr("hurt")));
+        }
+        if (TemperatureData.ClientCache.shockTicks > 0) {
+            int col = TemperatureData.ClientCache.shockSign < 0 ? 0x62C8FF : 0xFF8C42;
+            chips.add(new StatusChip(ICON_SHOCK, col, 0xFFE8C8, tr("shock")));
         }
         if (displayTemp < 32.8 || displayTemp >= 40.8) {
-            chips.add(new StatusChip(ICON_BROKEN_HEART, 0xF05868, 0xFFC2CA, "-50%"));
-        }
-        if (state.ordinal() <= TemperatureState.SHIVERING.ordinal() && !activelyWarming && !cozyHearth) {
-            chips.add(new StatusChip(ICON_DRUMSTICK, 0xC97A4A, 0xF5D8B8, "-1/20s"));
-        } else if (state.ordinal() >= TemperatureState.SWEATING.ordinal() && !activelyCooling) {
-            chips.add(new StatusChip(ICON_DRUMSTICK, 0xC97A4A, 0xF5D8B8, "-1/33s"));
-        }
-        if (state.ordinal() <= TemperatureState.HYPOTHERMIA.ordinal()) {
-            chips.add(new StatusChip(ICON_BOOT, 0x7BC4FF, 0xD4ECFF, "Slow"));
-        } else if (state.ordinal() >= TemperatureState.HEAT_EXHAUSTION.ordinal()) {
-            chips.add(new StatusChip(ICON_SWORD, 0xFFA25A, 0xFFE2BE, "Weak"));
+            chips.add(new StatusChip(ICON_BROKEN_HEART, 0xF05868, 0xFFC2CA, exact ? "-50%" : tr("low_heal")));
         }
 
+        // 2. Hunger & thirst drains (exact MC math!)
+        if (state.ordinal() <= TemperatureState.SHIVERING.ordinal() && !activelyWarming && !cozyHearth) {
+            String drain = !exact ? tr("hunger")
+                    : (state.ordinal() <= TemperatureState.SEVERE_HYPOTHERMIA.ordinal() ? "-1/14s" : "-1/20s");
+            chips.add(new StatusChip(ICON_DRUMSTICK, 0xC97A4A, 0xF5D8B8, drain));
+        } else if (displayTemp >= sweatStart && !activelyCooling) {
+            String drain = !exact ? tr("hunger")
+                    : (state.ordinal() >= TemperatureState.HEAT_EXHAUSTION.ordinal() ? "-1/25s" : "-1/33s");
+            chips.add(new StatusChip(ICON_DRUMSTICK, 0xC97A4A, 0xF5D8B8, drain));
+            if (TemperatureData.ClientCache.thirstLoaded) {
+                chips.add(new StatusChip(ICON_DROPLET, 0x5CC8FF, 0xCCF0FF, tr("thirst")));
+            }
+        }
+
+        // 3. Movement / combat debuffs
+        if (state.ordinal() <= TemperatureState.HYPOTHERMIA.ordinal()) {
+            chips.add(new StatusChip(ICON_BOOT, 0x7BC4FF, 0xD4ECFF, tr("slow")));
+            if (state.ordinal() <= TemperatureState.SEVERE_HYPOTHERMIA.ordinal() && !activelyWarming) {
+                chips.add(new StatusChip(ICON_PICKAXE, 0x9BB8D8, 0xD8E6F5, tr("fatigue")));
+            }
+        } else if (state.ordinal() >= TemperatureState.HEAT_EXHAUSTION.ordinal()) {
+            chips.add(new StatusChip(ICON_SWORD, 0xFFA25A, 0xFFE2BE, tr("weak")));
+        }
+
+        // 4. Room air, protection, rewards & tipsy
         if (TemperatureData.ClientCache.stuffyLevel > 55) {
             chips.add(new StatusChip(ICON_SMOKE, 0xC0CCD8, 0xE2E8F0,
-                    TemperatureData.ClientCache.stuffyLevel > 72 ? "Vent" : "Stuffy"));
+                    TemperatureData.ClientCache.stuffyLevel > 72 ? tr("vent") : tr("stuffy")));
+        } else if (TemperatureData.ClientCache.freshAirTicks > 0) {
+            chips.add(new StatusChip(ICON_WIND, 0x86ECE2, 0xD4FFF9, tr("fresh_air")));
+        }
+        if (TemperatureData.ClientCache.alcoholTicks > 0) {
+            chips.add(new StatusChip(ICON_MUG, 0xE89EFF, 0xF5DCFF, tr("tipsy")));
         }
         if (TemperatureData.ClientCache.fireResActive && displayTemp >= 37.6) {
-            chips.add(new StatusChip(ICON_SHIELD, 0xFF9436, 0xFFD8A8, "Ward"));
+            chips.add(new StatusChip(ICON_SHIELD, 0xFF9436, 0xFFD8A8, tr("ward")));
         } else if (TemperatureData.ClientCache.conduitActive) {
-            chips.add(new StatusChip(ICON_SHIELD, 0x5CE0FF, 0xCCF8FF, "Calm"));
+            chips.add(new StatusChip(ICON_SHIELD, 0x5CE0FF, 0xCCF8FF, tr("calm")));
         }
-        if ((comfort == 1 || cozyHearth) && TemperatureData.ClientCache.comfortTicks > 0) {
-            chips.add(new StatusChip(ICON_HEART, 0xFF8A5C, 0xFFD8B8, "+1HP/4s"));
+        if ((comfort == 1 || cozyHearth) && TemperatureData.ClientCache.comfortTicks > 0 && TemperatureData.ClientCache.stuffyLevel <= 80) {
+            chips.add(new StatusChip(ICON_HEART, 0xFF8A5C, 0xFFD8B8, exact ? "+1HP/4s" : tr("regen")));
         } else if (comfort == 2 && TemperatureData.ClientCache.comfortTicks > 0) {
-            chips.add(new StatusChip(ICON_SHIELD, 0x52E8D0, 0xC8FFF6, "Fresh"));
+            chips.add(new StatusChip(ICON_SHIELD, 0x52E8D0, 0xC8FFF6, tr("fresh")));
+        } else if (TemperatureData.ClientCache.comfortStreakActive) {
+            chips.add(new StatusChip(ICON_STAR, 0x7EE89E, 0xDCFFE4, tr("thriving")));
+        } else if (TemperatureData.ClientCache.bedWarmthTicks > 0) {
+            chips.add(new StatusChip(ICON_BED, 0xF0B0A8, 0xFFE2DC, tr("rested")));
         }
-        int wetPct = (int) Math.round(Mth.clamp(TemperatureData.ClientCache.wetness, 0.0, 1.0) * 100.0);
-        boolean inSwimTag = scenario.contains("Swim") || scenario.equals("Cooling Dip");
-        if (wetPct >= 15 && !inSwimTag) {
-            chips.add(new StatusChip(ICON_DROPLET, 0x52B4FF, 0xCCE8FF, wetPct + "%"));
+
+        // 5. Armor & acclimatization tags
+        int armorStatus = TemperatureData.ClientCache.armorStatus;
+        if (armorStatus == 1) {
+            chips.add(new StatusChip(ICON_TUNIC, 0xC99862, 0xF5E0C2, tr("insulated")));
+        } else if (armorStatus == 2) {
+            chips.add(new StatusChip(ICON_TUNIC, 0xFF8E48, 0xFFD8B8, tr("hot_gear")));
+        } else if (armorStatus == 3) {
+            chips.add(new StatusChip(ICON_TUNIC, 0xB88CE8, 0xE6D8FF, tr("nether_ward")));
+        }
+        if (Math.abs(acclim) >= 0.45) {
+            boolean cold = acclim < 0;
+            chips.add(new StatusChip(cold ? ICON_SNOW : ICON_STAR,
+                    cold ? 0x8CE0FF : 0xFFC25C, cold ? 0xDAF4FF : 0xFFECC8,
+                    tr(cold ? "cold_hardy" : "heat_hardy")));
+        }
+
+        // 6. Wetness & food/drink
+        if (TemperatureConfig.CLIENT.enableWetnessChip.get()) {
+            int wetPct = (int) Math.round(Mth.clamp(TemperatureData.ClientCache.wetness, 0.0, 1.0) * 100.0);
+            boolean inSwimTag = scenario.contains("Swim") || scenario.equals("Cooling Dip");
+            if (wetPct >= 15 && !inSwimTag) {
+                chips.add(new StatusChip(ICON_DROPLET, 0x52B4FF, 0xCCE8FF, wetPct + "%"));
+            }
         }
         int foodKind = TemperatureData.ClientCache.foodBuffKind;
         if (foodKind > 0 && TemperatureData.ClientCache.foodBuffTicks > 0) {
-            String fLabel = switch (foodKind) {
-                case 1 -> "Hot";
-                case 2, 5 -> "Cool";
-                case 4 -> "Spicy";
-                default -> "Meal";
+            String fKey = switch (foodKind) {
+                case 1 -> "hot";
+                case 2, 5 -> "cool";
+                case 4 -> "spicy";
+                default -> "meal";
             };
+            String[] fIcon = foodKind == 4 ? ICON_FLAME_SPICY : (foodKind == 2 || foodKind == 5 ? ICON_SNOW : ICON_BOWL);
             int fCol = (foodKind == 2 || foodKind == 5) ? 0x5CE0FF : (foodKind == 4 ? 0xF06842 : 0xF0B85A);
-            chips.add(new StatusChip(ICON_BOWL, fCol, 0xF5E6CC, fLabel));
+            chips.add(new StatusChip(fIcon, fCol, 0xF5E6CC, tr(fKey)));
         }
 
         if (chips.isEmpty()) return 0;
@@ -539,10 +682,10 @@ public final class TemperatureHud {
             gfx.pose().pushPose();
             gfx.pose().translate(x + 8.5f, y + 1.0f, 0.0f);
             gfx.pose().scale(CHIP_SCALE, CHIP_SCALE, 1.0f);
-            drawSoftText(gfx, font, chip.label(), 0, 0, chip.accentRgb(), alpha);
+            drawSoftText(gfx, font, chip.text(), 0, 0, chip.accentRgb(), alpha);
             gfx.pose().popPose();
 
-            x += 9 + Math.round(font.width(chip.label()) * CHIP_SCALE) + 5;
+            x += 9 + Math.round(font.width(chip.text()) * CHIP_SCALE) + 5;
         }
         return 1;
     }
@@ -568,7 +711,6 @@ public final class TemperatureHud {
     }
 
     // ==================== HELPERS ====================
-    /** Consistent clean single drop shadow (no heavy outline, no buggy color shifts). */
     private static void drawSoftText(GuiGraphics gfx, Font font, String text, int x, int y, int rgb, double alpha) {
         gfx.drawString(font, text, x + 1, y + 1, argb(120, alpha, 0x05080D), false);
         gfx.drawString(font, text, x, y, argb(255, alpha, rgb), false);
@@ -652,6 +794,13 @@ public final class TemperatureHud {
             ".####",
             ".####"
     };
+    private static final String[] ICON_PICKAXE = {
+            ".####",
+            "..##.",
+            ".#.#.",
+            "#..#.",
+            "#...."
+    };
     private static final String[] ICON_SWORD = {
             "...##",
             "..##.",
@@ -680,11 +829,67 @@ public final class TemperatureHud {
             ".###.",
             ".##.."
     };
+    private static final String[] ICON_WIND = {
+            "####.",
+            "....#",
+            ".###.",
+            ".....",
+            "#####"
+    };
     private static final String[] ICON_BOWL = {
             ".#.#.",
             ".....",
             "#####",
             "#####",
             ".###."
+    };
+    private static final String[] ICON_BED = {
+            "#....",
+            "##.##",
+            "#####",
+            "#####",
+            "#...#"
+    };
+    private static final String[] ICON_TUNIC = {
+            "#.#.#",
+            "#####",
+            ".###.",
+            ".###.",
+            ".###."
+    };
+    private static final String[] ICON_STAR = {
+            "..#..",
+            "..#..",
+            "#####",
+            "..#..",
+            "..#.."
+    };
+    private static final String[] ICON_SHOCK = {
+            "..##.",
+            ".##..",
+            "#####",
+            "..##.",
+            ".##.."
+    };
+    private static final String[] ICON_FLAME_SPICY = {
+            "..#..",
+            ".##..",
+            ".###.",
+            "#####",
+            ".###."
+    };
+    private static final String[] ICON_SNOW = {
+            "..#..",
+            "#.#.#",
+            "#####",
+            "#.#.#",
+            "..#.."
+    };
+    private static final String[] ICON_MUG = {
+            "###..",
+            "#.#.#",
+            "#.#.#",
+            "#.#..",
+            "###.."
     };
 }
