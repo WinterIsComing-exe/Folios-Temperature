@@ -268,4 +268,27 @@
 
   "death.attack.foliostemperature.hypothermia": "%1$s froze to death",
   "death.attack.foliostemperature.hyperthermia": "%1$s succumbed to heatstroke"
+  "foliostemperature.key.category": "Folio's Temperature",
+  "foliostemperature.key.cycle_hud": "Cycle HUD Mode (Full / Minimal / Hidden)",
+  "foliostemperature.hud_mode.full": "Temp HUD: Full",
+  "foliostemperature.hud_mode.minimal": "Temp HUD: Minimal",
+  "foliostemperature.hud_mode.hidden": "Temp HUD: Hidden",
+  "foliostemperature.chip.fan_vent": "Exhaust",
+  "foliostemperature.chip.home": "Home",
+  "foliostemperature.chip.huddle": "Huddle",
+  "foliostemperature.chip.hot_spring": "Bath",
+  "foliostemperature.chip.frost_gear": "FrostGear",
+  "foliostemperature.chip.heat_gear": "HeatGear",
+  "foliostemperature.tooltip.nether_ward": "Nether Ward (-2.5°C in Nether) · Heavy Sun Heat",
+  "foliostemperature.tooltip.frost_gear": "Frost Gear (-1.5°C in Heat)",
+  "foliostemperature.tooltip.heat_gear": "Heat Gear (Sun/Desert Cooling)",
+  "foliostemperature.flavor.thermal_shock_hot_adapted": "Harsh heat slams into your cold-adapted body.",
+  "foliostemperature.flavor.rainwater_drink": "Cool rainwater refreshes you.",
+  "foliostemperature.flavor.hot_spring_bath": "Warm mineral water eases the chill.",
+  "foliostemperature.flavor.steamed_relaxed": "You step out steamed and relaxed.",
+  "foliostemperature.flavor.chimney_vented": "The chimney draws hearth smoke cleanly away.",
+  "foliostemperature.flavor.create_fan_suction_vent": "The suction fan pulls stale indoor heat out.",
+  "foliostemperature.flavor.home_hearth": "Home hearth wraps the room in steady comfort.",
+  "foliostemperature.flavor.heating_cask": "Warmth radiates softly from the heating cask.",
+  "foliostemperature.flavor.ice_crate_cool": "Crisp cold air drifts from the ice crate."
 }
