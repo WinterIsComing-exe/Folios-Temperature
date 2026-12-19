@@ -43,7 +43,13 @@
   "foliostemperature.effect.cold_slow": "Slow/+Hunger",
   "foliostemperature.effect.sweat": "+Hunger/+Thirst",
   "foliostemperature.effect.heat_weak": "Weakness",
-  "foliostemperature.effect.collapse": "-50% Heal/Harm",
+  "foliostemperature.effect.collapse": "-50% Healing",
+
+  "foliostemperature.hud.fx.slow": "Slow",
+  "foliostemperature.hud.fx.hunger": "Hunger",
+  "foliostemperature.hud.fx.weak": "Weak",
+  "foliostemperature.hud.fx.heal": "Heal -50%",
+  "foliostemperature.hud.fx.stuffy": "Stuffy",
 
   "foliostemperature.buff.hearth_warmth": "Hearth",
   "foliostemperature.buff.rainy_hearth": "Cozy",
