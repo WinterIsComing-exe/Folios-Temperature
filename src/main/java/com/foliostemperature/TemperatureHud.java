@@ -9,6 +9,7 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.Mth;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -22,6 +23,7 @@ import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.common.NeoForge;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -32,6 +34,15 @@ public final class TemperatureHud {
     private static long lastFrameNanos = 0L;
     private static TemperatureState lastShownState = TemperatureState.BALANCED;
     private static long stageBannerUntilNanos = 0L;
+
+    private static String lastScenarioTag = "";
+    private static long scenarioUntilNanos = 0L;
+
+    private static long lastSeenWhisperSeq = 0L;
+    private static String activeWhisperKey = "";
+    private static int activeWhisperColorRgb = 0xE6ECF5;
+    private static long activeWhisperStartNanos = 0L;
+    private static boolean activeWhisperPriority = false;
 
     public static void registerClientHooks(ModContainer container) {
         container.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
@@ -46,6 +57,13 @@ public final class TemperatureHud {
         lastFrameNanos = 0L;
         lastShownState = TemperatureState.BALANCED;
         stageBannerUntilNanos = 0L;
+        lastScenarioTag = "";
+        scenarioUntilNanos = 0L;
+        lastSeenWhisperSeq = 0L;
+        activeWhisperKey = "";
+        activeWhisperColorRgb = 0xE6ECF5;
+        activeWhisperStartNanos = 0L;
+        activeWhisperPriority = false;
     }
 
     @SubscribeEvent
@@ -64,28 +82,47 @@ public final class TemperatureHud {
         if (mc.player.isCreative() || mc.player.isSpectator()) return;
 
         long now = System.nanoTime();
-        double dt = lastFrameNanos == 0L ? 0.016 : Math.min(0.1, (now - lastFrameNanos) / 1_000_000_000.0);
+        double dt = lastFrameNanos == 0L ? 0.016 : Math.min(0.1, Math.max(0.001, (now - lastFrameNanos) / 1_000_000_000.0));
         lastFrameNanos = now;
 
-        // Server-lag-immune client interpolation
+        // Track incoming whisper packets cleanly
+        long seq = TemperatureData.ClientCache.whisperSeq;
+        if (seq != lastSeenWhisperSeq) {
+            lastSeenWhisperSeq = seq;
+            String incomingKey = TemperatureData.ClientCache.whisperKey;
+            if (incomingKey != null && !incomingKey.isEmpty()) {
+                activeWhisperKey = incomingKey;
+                activeWhisperColorRgb = TemperatureData.ClientCache.whisperColorRgb;
+                activeWhisperPriority = TemperatureData.ClientCache.whisperPriority;
+                activeWhisperStartNanos = now;
+            }
+        }
+
+        // Server-lag-immune client interpolation with NaN guards
         double targetServerTemp = TemperatureData.ClientCache.serverBodyTemp;
+        if (!Double.isFinite(targetServerTemp)) targetServerTemp = TemperatureState.NEUTRAL_C;
+        if (!Double.isFinite(displayTemp)) displayTemp = TemperatureState.NEUTRAL_C;
+
         if (TemperatureData.ClientCache.received && TemperatureData.ClientCache.lastUpdateNanos > 0L) {
-            double ageSec = Math.min(1.0, (now - TemperatureData.ClientCache.lastUpdateNanos) / 1_000_000_000.0);
-            double predicted = targetServerTemp + TemperatureData.ClientCache.ratePerSec * ageSec;
-            double goal = TemperatureData.ClientCache.serverTargetTemp;
-            targetServerTemp = TemperatureData.ClientCache.ratePerSec >= 0
+            double ageSec = Mth.clamp((now - TemperatureData.ClientCache.lastUpdateNanos) / 1_000_000_000.0, 0.0, 1.0);
+            double rate = Double.isFinite(TemperatureData.ClientCache.ratePerSec) ? TemperatureData.ClientCache.ratePerSec : 0.0;
+            double goal = Double.isFinite(TemperatureData.ClientCache.serverTargetTemp)
+                    ? TemperatureData.ClientCache.serverTargetTemp
+                    : targetServerTemp;
+            double predicted = targetServerTemp + rate * ageSec;
+            targetServerTemp = rate >= 0.0
                     ? Math.min(predicted, Math.max(targetServerTemp, goal))
                     : Math.max(predicted, Math.min(targetServerTemp, goal));
         }
 
         displayTemp += (targetServerTemp - displayTemp) * (1.0 - Math.exp(-8.5 * dt));
+        displayTemp = Mth.clamp(displayTemp, TemperatureState.MIN_DISPLAY_C - 2.0, TemperatureState.MAX_DISPLAY_C + 2.0);
         double cursorNorm = TemperatureState.toNormalized(displayTemp);
 
-        // Deeper zoom (~2.0°C full stem span) so even 0.1°C visibly moves the liquid!
+        // ~2.0°C zoomed window so even 0.1°C visibly moves the liquid
         double distFromCenter = Math.abs(cursorNorm - 0.5) * 2.0;
         double halfSpan = Mth.lerp(distFromCenter, 0.085, 0.068);
 
-        // Wide deadzone: liquid rises/drops freely across 21%..79% before camera pans
         double deadzone = halfSpan * 0.58;
         double goalCenter = displayZoomCenter;
         if (cursorNorm > displayZoomCenter + deadzone) goalCenter = cursorNorm - deadzone;
@@ -103,163 +140,249 @@ public final class TemperatureHud {
             stageBannerUntilNanos = now + 3_500_000_000L;
         }
 
-        double alphaFactor = 1.0;
-        if (state.isDangerPulse()) {
-            alphaFactor = 0.76 + 0.24 * Math.sin(now / 150_000_000.0);
-        } else if (TemperatureConfig.CLIENT.fadeWhenBalanced.get()
-                && state == TemperatureState.BALANCED
-                && Math.abs(TemperatureData.ClientCache.ratePerSec) < 0.015) {
-            alphaFactor = 0.55;
-        }
-
-        // Thermometer total height includes top cap (1px) + stem + bulb (5px)
-        int sw = gfx.guiWidth();
-        int sh = gfx.guiHeight();
-        int totalH = TemperatureConfig.CLIENT.barHeight.get();
-        int stemH = Math.max(22, totalH - 6);
-        int trackW = 3;
-        int trackX = (sw / 2) + 91 + 6 + TemperatureConfig.CLIENT.hudXOffset.get();
-        int bulbBottomY = sh - 2 + TemperatureConfig.CLIENT.hudYOffset.get();
-        int bulbY = bulbBottomY - 4;
-        int stemBottom = bulbY;
-        int stemTop = stemBottom - stemH;
-
-        // Compute adaptive 1px glass rim color:
-        // Frosted white glass normally; smoothly switches to thin dark slate if liquid inside is bright icy-white!
-        int liquidRgb = TemperatureState.sampleMasterGradient(cursorNorm);
-        double lum = relativeLuminance(liquidRgb);
-        double darkBlend = Mth.clamp((lum - 0.62) / 0.22, 0.0, 1.0);
-        int rimMainRgb = state.isDangerPulse()
-                ? state.getColorRgb()
-                : TemperatureState.lerpRgb(0xEEF6FF, 0x263547, darkBlend);
-        int rimShadeRgb = state.isDangerPulse()
-                ? TemperatureState.lerpRgb(state.getColorRgb(), 0x10141A, 0.30)
-                : TemperatureState.lerpRgb(0xB8CBE0, 0x18222E, darkBlend);
-        int rimMain = ((int) Math.round(212 * alphaFactor) << 24) | rimMainRgb;
-        int rimShade = ((int) Math.round(192 * alphaFactor) << 24) | rimShadeRgb;
-
-        // Compute exact meniscus height inside the glass stem
-        double cursorFrac = Mth.clamp((cursorNorm - winMin) / Math.max(0.0001, winMax - winMin), 0.0, 1.0);
-        int cursorY = (int) Math.round(stemBottom - 1 - cursorFrac * (stemH - 1));
-        if (displayTemp < 33.5 && ((now / 90_000_000L) % 2 == 0)) {
-            cursorY = Mth.clamp(cursorY + (((now / 180_000_000L) % 2 == 0) ? 1 : -1), stemTop, stemBottom - 1);
-        }
-
-        // 1. Draw rounded 1px glass thermometer frame (matching Hearts/Hunger thinness!)
-        drawGlassFrame(gfx, trackX, stemTop, trackW, stemH, bulbY, rimMain, rimShade);
-
-        // 2. Draw glossy bottom bulb filled with current live liquid color
-        drawLiquidBulb(gfx, trackX, bulbY, liquidRgb, alphaFactor);
-
-        // 3. Draw Lit Liquid BELOW meniscus + Dimmed Translucent Hollow Glass ABOVE meniscus
-        for (int py = 0; py < stemH; py++) {
-            int rowY = stemTop + py;
-            double frac = 1.0 - (py / (double) Math.max(1, stemH - 1));
-            int baseRgb = TemperatureState.sampleMasterGradient(Mth.lerp(frac, winMin, winMax));
-
-            if (rowY > cursorY) {
-                // Lit vivid liquid column with subtle cylindrical glass shine
-                int leftRgb = TemperatureState.lerpRgb(baseRgb, 0xFFFFFF, 0.30);
-                int rightRgb = TemperatureState.lerpRgb(baseRgb, 0x090C12, 0.16);
-                int a = (int) (235 * alphaFactor) << 24;
-                gfx.fill(trackX, rowY, trackX + 1, rowY + 1, a | leftRgb);
-                gfx.fill(trackX + 1, rowY, trackX + 2, rowY + 1, a | baseRgb);
-                gfx.fill(trackX + 2, rowY, trackX + 3, rowY + 1, a | rightRgb);
-            } else if (rowY < cursorY) {
-                // Dimmed hollow glass chamber (subtle whisper of upcoming color + frosted left streak)
-                int glassRgb = TemperatureState.lerpRgb(0x101620, baseRgb, 0.24);
-                int aGlass = (int) (120 * alphaFactor) << 24;
-                gfx.fill(trackX, rowY, trackX + trackW, rowY + 1, aGlass | glassRgb);
-                int aShine = (int) (72 * alphaFactor) << 24;
-                gfx.fill(trackX, rowY, trackX + 1, rowY + 1, aShine | 0xFFFFFF);
-            } else {
-                // Crisp bright white meniscus liquid surface
-                int aMeniscus = (int) (245 * alphaFactor) << 24;
-                gfx.fill(trackX, rowY, trackX + trackW, rowY + 1, aMeniscus | 0xFFFFFF);
+        String currentScenario = TemperatureData.ClientCache.scenarioTag;
+        if (currentScenario == null) currentScenario = "";
+        if (!currentScenario.equals(lastScenarioTag)) {
+            lastScenarioTag = currentScenario;
+            if (!currentScenario.isEmpty()) {
+                scenarioUntilNanos = now + 4_000_000_000L;
             }
         }
 
-        // 4. Scrolling frosted-white 0.2°C & 1.0°C glass graduation ticks
+        double alphaFactor = 1.0;
+        double dangerPulse = 0.0;
+        if (state.isDangerPulse()) {
+            dangerPulse = 0.5 + 0.5 * Math.sin(now / 150_000_000.0);
+            alphaFactor = 0.85 + 0.15 * dangerPulse;
+        } else if (TemperatureConfig.CLIENT.fadeWhenBalanced.get()
+                && state == TemperatureState.BALANCED
+                && Math.abs(TemperatureData.ClientCache.ratePerSec) < 0.015
+                && now >= scenarioUntilNanos) {
+            alphaFactor = 0.58;
+        }
+
+        // Sleek straight vertical glass bar (no bulb): 4px inner column, 6px outer width
+        int sw = gfx.guiWidth();
+        int sh = gfx.guiHeight();
+        int totalH = Mth.clamp(TemperatureConfig.CLIENT.barHeight.get(), 22, 60);
+        int innerH = Math.max(20, totalH - 2);
+        int innerW = 4;
+        int trackX = (sw / 2) + 91 + 7 + TemperatureConfig.CLIENT.hudXOffset.get();
+        int bottomY = sh - 2 + TemperatureConfig.CLIENT.hudYOffset.get();
+        int innerBottom = bottomY - 1;
+        int innerTop = innerBottom - innerH;
+
+        // Crisp 1px Minecraft-style near-black outline (pulses gently only in critical danger)
+        int outlineRgb = state.isDangerPulse()
+                ? TemperatureState.lerpRgb(0x0D0F14, state.getColorRgb(), 0.55 * dangerPulse)
+                : 0x0D0F14;
+        int outlineArgb = ((int) Math.round(238 * alphaFactor) << 24) | outlineRgb;
+
+        // Exact meniscus height inside the glass bar
+        double cursorFrac = Mth.clamp((cursorNorm - winMin) / Math.max(0.0001, winMax - winMin), 0.0, 1.0);
+        int cursorY = (int) Math.round(innerBottom - 1 - cursorFrac * (innerH - 1));
+        if (displayTemp < 33.5 && ((now / 90_000_000L) % 2 == 0)) {
+            cursorY = Mth.clamp(cursorY + (((now / 180_000_000L) % 2 == 0) ? 1 : -1), innerTop, innerBottom - 1);
+        } else {
+            cursorY = Mth.clamp(cursorY, innerTop, innerBottom - 1);
+        }
+
+        // 1. Sleek straight beveled glass border (4 outer corners open for clean vanilla UI feel)
+        gfx.fill(trackX, innerTop - 1, trackX + innerW, innerTop, outlineArgb);
+        gfx.fill(trackX, innerBottom, trackX + innerW, innerBottom + 1, outlineArgb);
+        gfx.fill(trackX - 1, innerTop, trackX, innerBottom, outlineArgb);
+        gfx.fill(trackX + innerW, innerTop, trackX + innerW + 1, innerBottom, outlineArgb);
+
+        // 2. Lit liquid BELOW meniscus + dark translucent glass ABOVE meniscus
+        for (int py = 0; py < innerH; py++) {
+            int rowY = innerTop + py;
+            double frac = 1.0 - (py / (double) Math.max(1, innerH - 1));
+            int baseRgb = TemperatureState.sampleMasterGradient(Mth.lerp(frac, winMin, winMax));
+
+            if (rowY > cursorY) {
+                int leftRgb = TemperatureState.lerpRgb(baseRgb, 0xFFFFFF, 0.28);
+                int midLeftRgb = TemperatureState.lerpRgb(baseRgb, 0xFFFFFF, 0.07);
+                int rightRgb = TemperatureState.lerpRgb(baseRgb, 0x090C12, 0.22);
+                int a = (int) (242 * alphaFactor) << 24;
+                gfx.fill(trackX, rowY, trackX + 1, rowY + 1, a | leftRgb);
+                gfx.fill(trackX + 1, rowY, trackX + 2, rowY + 1, a | midLeftRgb);
+                gfx.fill(trackX + 2, rowY, trackX + 3, rowY + 1, a | baseRgb);
+                gfx.fill(trackX + 3, rowY, trackX + 4, rowY + 1, a | rightRgb);
+            } else if (rowY < cursorY) {
+                int glassRgb = TemperatureState.lerpRgb(0x141820, baseRgb, 0.16);
+                int aGlass = (int) (170 * alphaFactor) << 24;
+                gfx.fill(trackX, rowY, trackX + innerW, rowY + 1, aGlass | glassRgb);
+                gfx.fill(trackX, rowY, trackX + 1, rowY + 1, ((int) (46 * alphaFactor) << 24) | 0xFFFFFF);
+            } else {
+                int topRgb = TemperatureState.lerpRgb(baseRgb, 0xFFFFFF, 0.58);
+                int glintRgb = TemperatureState.lerpRgb(baseRgb, 0xFFFFFF, 0.85);
+                int a = (int) (248 * alphaFactor) << 24;
+                gfx.fill(trackX, rowY, trackX + 1, rowY + 1, a | glintRgb);
+                gfx.fill(trackX + 1, rowY, trackX + 4, rowY + 1, a | topRgb);
+            }
+        }
+
+        // 3. Subtle scrolling 0.5°C / 1.0°C glass graduation ticks
         if (TemperatureConfig.CLIENT.showScrollingRuler.get()) {
-            for (int step = 280; step <= 430; step += 2) {
+            for (int step = 280; step <= 430; step += 5) {
                 double c = step / 10.0;
                 double tNorm = TemperatureState.toNormalized(c);
                 if (tNorm <= winMin || tNorm >= winMax) continue;
                 double f = (tNorm - winMin) / Math.max(0.0001, winMax - winMin);
-                int ry = (int) Math.round(stemBottom - 1 - f * (stemH - 1));
-                if (ry == cursorY) continue;
+                int ry = (int) Math.round(innerBottom - 1 - f * (innerH - 1));
+                if (ry == cursorY || ry < innerTop || ry >= innerBottom) continue;
                 boolean major = (step % 10 == 0);
-                int tickRgb = (ry > cursorY && relativeLuminance(TemperatureState.sampleMasterGradient(tNorm)) > 0.65)
-                        ? 0x1E2A38 : 0xFFFFFF;
+                int a = (int) ((ry < cursorY ? (major ? 75 : 40) : (major ? 56 : 28)) * alphaFactor) << 24;
                 if (major) {
-                    int a = (int) ((ry < cursorY ? 125 : 95) * alphaFactor) << 24;
-                    gfx.fill(trackX + 1, ry, trackX + trackW, ry + 1, a | tickRgb);
+                    gfx.fill(trackX + 2, ry, trackX + innerW, ry + 1, a | 0xFFFFFF);
                 } else {
-                    int a = (int) ((ry < cursorY ? 68 : 50) * alphaFactor) << 24;
-                    gfx.fill(trackX + trackW - 1, ry, trackX + trackW, ry + 1, a | tickRgb);
+                    gfx.fill(trackX + innerW - 1, ry, trackX + innerW, ry + 1, a | 0xFFFFFF);
                 }
             }
         }
 
-        // 5. Faint target ghost line (shows where temperature is heading)
+        // 4. Faint target indicator line inside the glass
         if (TemperatureConfig.CLIENT.showTargetPip.get()) {
-            double targetNorm = TemperatureState.toNormalized(TemperatureData.ClientCache.serverTargetTemp);
+            double serverTarget = Double.isFinite(TemperatureData.ClientCache.serverTargetTemp)
+                    ? TemperatureData.ClientCache.serverTargetTemp
+                    : displayTemp;
+            double targetNorm = TemperatureState.toNormalized(serverTarget);
             double pipFrac = Mth.clamp((targetNorm - winMin) / Math.max(0.0001, winMax - winMin), 0.0, 1.0);
-            int pipY = (int) Math.round(stemBottom - 1 - pipFrac * (stemH - 1));
+            int pipY = Mth.clamp((int) Math.round(innerBottom - 1 - pipFrac * (innerH - 1)), innerTop, innerBottom - 1);
             if (Math.abs(pipY - cursorY) >= 2) {
-                int pipRgb = TemperatureState.fromCelsius(TemperatureData.ClientCache.serverTargetTemp).getColorRgb();
-                gfx.fill(trackX, pipY, trackX + trackW, pipY + 1, ((int) (145 * alphaFactor) << 24) | pipRgb);
+                int pipRgb = TemperatureState.fromCelsius(serverTarget).getColorRgb();
+                gfx.fill(trackX, pipY, trackX + innerW, pipY + 1, ((int) (140 * alphaFactor) << 24) | pipRgb);
             }
         }
 
-        // 6. Sleek 1px glass collar pinch marks hugging the tube (zero clunky white triangle!)
-        int pinchMain = ((int) (245 * alphaFactor) << 24) | 0xFFFFFF;
-        int pinchShadow = ((int) (140 * alphaFactor) << 24) | 0x10131A;
-        gfx.fill(trackX - 2, cursorY + 1, trackX - 1, cursorY + 2, pinchShadow);
-        gfx.fill(trackX - 2, cursorY, trackX - 1, cursorY + 1, pinchMain);
-        gfx.fill(trackX + trackW + 1, cursorY + 1, trackX + trackW + 3, cursorY + 2, pinchShadow);
-        gfx.fill(trackX + trackW + 1, cursorY, trackX + trackW + 3, cursorY + 1, pinchMain);
+        // 5. Crisp mini pixel-art status badges above the bar (no missing PNG checkerboards!)
+        if (TemperatureConfig.CLIENT.showBuffBadges.get()) {
+            renderBuffBadges(gfx, trackX - 1, innerTop - 10, alphaFactor);
+        }
 
-        // 7. Clean floating text (NO black box!) positioned beside the middle of the stem
-        renderFloatingReadout(gfx, mc.font, trackX + trackW + 5, stemTop + (stemH / 2), state, alphaFactor, now);
+        // 6. Clean floating Minecraft readout beside the bar
+        renderFloatingReadout(gfx, mc.font, trackX + innerW + 5, innerTop + (innerH / 2), state, alphaFactor, now);
+
+        // 7. Custom italic, zero-background cozy whisper line above the hotbar stack
+        if (TemperatureConfig.CLIENT.showFlavorWhisper.get()) {
+            boolean underwater = mc.player.getAirSupply() < mc.player.getMaxAirSupply();
+            renderFlavorWhisper(gfx, mc.font, sw, sh, underwater, now);
+        }
     }
 
-    private static void drawGlassFrame(GuiGraphics gfx, int x, int stemTop, int w, int stemH,
-                                       int bulbY, int rimMain, int rimShade) {
-        // Top rounded 1px glass tip
-        gfx.fill(x, stemTop - 1, x + w, stemTop, rimMain);
+    private static void renderBuffBadges(GuiGraphics gfx, int startX, int y, double alpha) {
+        int bx = startX;
+        int comfort = TemperatureData.ClientCache.comfortType;
+        int comfortTicks = TemperatureData.ClientCache.comfortTicks;
+        int comfortMax = Math.max(1, TemperatureData.ClientCache.comfortMaxTicks);
 
-        // Stem 1px thin side outlines
-        gfx.fill(x - 1, stemTop, x, stemTop + stemH, rimMain);
-        gfx.fill(x + w, stemTop, x + w + 1, stemTop + stemH, rimShade);
+        if (comfort > 0 && comfortTicks > 0) {
+            double frac = Mth.clamp(comfortTicks / (double) comfortMax, 0.0, 1.0);
+            if (comfort == 1) {
+                drawBadgeFrame(gfx, bx, y, 0xF2A84B, frac, alpha);
+                drawFlameGlyph(gfx, bx + 1, y + 1, alpha);
+            } else if (comfort == 2) {
+                drawBadgeFrame(gfx, bx, y, 0x5CE0CB, frac, alpha);
+                drawFreshGlyph(gfx, bx + 1, y + 1, alpha);
+            } else {
+                drawBadgeFrame(gfx, bx, y, 0xE8B568, frac, alpha);
+                drawRoofGlyph(gfx, bx + 1, y + 1, alpha);
+            }
+            bx += 9;
+        }
 
-        // Rounded 7x5 glass bulb outline (1px thin, centered symmetrically under 3px stem!)
-        // Shoulder & widest rows
-        gfx.fill(x - 2, bulbY, x - 1, bulbY + 3, rimMain);
-        gfx.fill(x + w + 1, bulbY, x + w + 2, bulbY + 3, rimShade);
-        // Bottom taper
-        gfx.fill(x - 1, bulbY + 3, x, bulbY + 4, rimMain);
-        gfx.fill(x + w, bulbY + 3, x + w + 1, bulbY + 4, rimShade);
-        // Bottom cap
-        gfx.fill(x, bulbY + 4, x + w, bulbY + 5, rimShade);
+        int bedTicks = TemperatureData.ClientCache.bedWarmthTicks;
+        if (bedTicks > 0) {
+            double frac = Mth.clamp(bedTicks / 500.0, 0.0, 1.0);
+            drawBadgeFrame(gfx, bx, y, 0xE6A8A2, frac, alpha);
+            drawBedGlyph(gfx, bx + 1, y + 1, alpha);
+            bx += 9;
+        }
+
+        if (TemperatureData.ClientCache.fireResActive && displayTemp >= 37.6) {
+            drawBadgeFrame(gfx, bx, y, 0xF2C84B, 1.0, alpha);
+            drawShieldGlyph(gfx, bx + 1, y + 1, alpha);
+            bx += 9;
+        }
+
+        int stuffy = TemperatureData.ClientCache.stuffyLevel;
+        if (stuffy > 55) {
+            double frac = Mth.clamp((stuffy - 55) / 45.0, 0.15, 1.0);
+            drawBadgeFrame(gfx, bx, y, 0xB8C0CA, frac, alpha);
+            drawSmokeGlyph(gfx, bx + 1, y + 1, alpha);
+        }
     }
 
-    private static void drawLiquidBulb(GuiGraphics gfx, int x, int bulbY, int rgb, double alpha) {
-        int a = (int) (240 * alpha) << 24;
-        int darkRgb = TemperatureState.lerpRgb(rgb, 0x090C12, 0.20);
-        int softHiRgb = TemperatureState.lerpRgb(rgb, 0xFFFFFF, 0.28);
+    private static void drawBadgeFrame(GuiGraphics gfx, int x, int y, int barRgb, double frac, double alpha) {
+        int out = ((int) Math.round(230 * alpha) << 24) | 0x0D0F14;
+        int bg = ((int) Math.round(185 * alpha) << 24) | 0x161A22;
+        int track = ((int) Math.round(190 * alpha) << 24) | 0x0B0D12;
+        int bar = ((int) Math.round(240 * alpha) << 24) | barRgb;
 
-        // Interior 5x3 + bottom 3x1
-        gfx.fill(x - 1, bulbY, x + 4, bulbY + 3, a | rgb);
-        gfx.fill(x, bulbY + 3, x + 3, bulbY + 4, a | darkRgb);
+        // Rounded-corner 7x7 icon box
+        gfx.fill(x + 1, y, x + 6, y + 1, out);
+        gfx.fill(x + 1, y + 6, x + 6, y + 7, out);
+        gfx.fill(x, y + 1, x + 1, y + 6, out);
+        gfx.fill(x + 6, y + 1, x + 7, y + 6, out);
+        gfx.fill(x + 1, y + 1, x + 6, y + 6, bg);
 
-        // Subtle right/bottom curve shadow
-        gfx.fill(x + 3, bulbY + 1, x + 4, bulbY + 3, a | darkRgb);
-        gfx.fill(x + 2, bulbY + 2, x + 3, bulbY + 3, a | darkRgb);
+        // Mini 5px countdown bar tucked under the badge
+        gfx.fill(x + 1, y + 7, x + 6, y + 8, track);
+        int fillW = Math.max(1, (int) Math.round(frac * 5.0));
+        gfx.fill(x + 1, y + 7, x + 1 + fillW, y + 8, bar);
+    }
 
-        // Glossy glass bottle specular highlight (top-left of bulb)
-        gfx.fill(x - 1, bulbY, x + 1, bulbY + 1, a | softHiRgb);
-        gfx.fill(x - 1, bulbY, x, bulbY + 2, ((int) (215 * alpha) << 24) | 0xFFFFFF);
+    private static void drawFlameGlyph(GuiGraphics gfx, int x, int y, double a) {
+        int outer = ((int) (245 * a) << 24) | 0xEE7F32;
+        int core = ((int) (250 * a) << 24) | 0xFFE38A;
+        gfx.fill(x + 2, y, x + 3, y + 1, outer);
+        gfx.fill(x + 1, y + 1, x + 4, y + 4, outer);
+        gfx.fill(x + 1, y + 4, x + 4, y + 5, outer);
+        gfx.fill(x + 2, y + 2, x + 3, y + 4, core);
+    }
+
+    private static void drawFreshGlyph(GuiGraphics gfx, int x, int y, double a) {
+        int main = ((int) (245 * a) << 24) | 0x5CE0CB;
+        int hi = ((int) (250 * a) << 24) | 0xC6FFF6;
+        gfx.fill(x + 2, y, x + 3, y + 1, hi);
+        gfx.fill(x + 1, y + 1, x + 4, y + 4, main);
+        gfx.fill(x + 2, y + 4, x + 3, y + 5, main);
+        gfx.fill(x + 1, y + 2, x + 2, y + 3, hi);
+    }
+
+    private static void drawRoofGlyph(GuiGraphics gfx, int x, int y, double a) {
+        int roof = ((int) (245 * a) << 24) | 0xD99A52;
+        int warm = ((int) (250 * a) << 24) | 0xFFE08C;
+        gfx.fill(x + 2, y, x + 3, y + 1, roof);
+        gfx.fill(x + 1, y + 1, x + 4, y + 2, roof);
+        gfx.fill(x, y + 2, x + 5, y + 3, roof);
+        gfx.fill(x + 1, y + 3, x + 4, y + 5, roof);
+        gfx.fill(x + 2, y + 3, x + 3, y + 5, warm);
+    }
+
+    private static void drawBedGlyph(GuiGraphics gfx, int x, int y, double a) {
+        int pillow = ((int) (250 * a) << 24) | 0xFFF3E6;
+        int blanket = ((int) (245 * a) << 24) | 0xD96C6C;
+        gfx.fill(x, y + 1, x + 2, y + 3, pillow);
+        gfx.fill(x + 2, y + 2, x + 5, y + 4, blanket);
+        gfx.fill(x, y + 3, x + 5, y + 4, blanket);
+    }
+
+    private static void drawShieldGlyph(GuiGraphics gfx, int x, int y, double a) {
+        int rim = ((int) (245 * a) << 24) | 0xE6B845;
+        int core = ((int) (250 * a) << 24) | 0xFFF1A8;
+        gfx.fill(x, y, x + 5, y + 3, rim);
+        gfx.fill(x + 1, y + 3, x + 4, y + 4, rim);
+        gfx.fill(x + 2, y + 4, x + 3, y + 5, rim);
+        gfx.fill(x + 1, y + 1, x + 4, y + 3, core);
+    }
+
+    private static void drawSmokeGlyph(GuiGraphics gfx, int x, int y, double a) {
+        int light = ((int) (225 * a) << 24) | 0xD4DCE6;
+        int mid = ((int) (210 * a) << 24) | 0x929DA8;
+        gfx.fill(x + 1, y, x + 4, y + 2, light);
+        gfx.fill(x, y + 2, x + 3, y + 4, mid);
+        gfx.fill(x + 2, y + 3, x + 5, y + 5, light);
     }
 
     private static void renderFloatingReadout(GuiGraphics gfx, Font font, int x, int midY,
@@ -269,7 +392,17 @@ public final class TemperatureHud {
                 || state != TemperatureState.BALANCED
                 || now < stageBannerUntilNanos;
 
-        if (!showC && !showName) return;
+        String scenario = TemperatureData.ClientCache.scenarioTag;
+        if (scenario == null) scenario = "";
+        double scenarioAlpha = 0.0;
+        if (TemperatureConfig.CLIENT.showScenarioTag.get() && !scenario.isEmpty() && now < scenarioUntilNanos) {
+            long rem = scenarioUntilNanos - now;
+            scenarioAlpha = rem < 1_000_000_000L ? (rem / 1_000_000_000.0) : 1.0;
+        }
+        int scenarioAlphaByte = (int) Math.round(215 * alpha * scenarioAlpha);
+        boolean showScenario = scenarioAlphaByte >= 8;
+
+        if (!showC && !showName && !showScenario) return;
 
         double rate = TemperatureData.ClientCache.ratePerSec;
         int arrowDir = rate > 0.012 ? 1 : (rate < -0.012 ? -1 : 0);
@@ -277,96 +410,190 @@ public final class TemperatureHud {
         int comfort = TemperatureData.ClientCache.comfortType;
 
         String tempStr = String.format(Locale.US, "%.1f°C", displayTemp);
-        Component stageComp = Component.translatable(state.getHudTranslationKey());
-        String stageStr = stageComp.getString();
-        boolean canPixelStage = PixelFont.isSupported(stageStr);
-        boolean usePixel = TemperatureConfig.CLIENT.usePixelBitmapFont.get() && canPixelStage;
+        String stageTitle = toTitleCase(Component.translatable(state.getHudTranslationKey()).getString());
 
+        int tempAlphaByte = Math.max(8, (int) Math.round(248 * alpha));
         int tempColor = state.isComfortable()
-                ? (((int) (250 * alpha) << 24) | 0xF7FAFF)
-                : state.getColorArgb((int) (255 * alpha));
-        int stageColor = state.getColorArgb((int) (255 * alpha));
+                ? ((tempAlphaByte << 24) | 0xF4F7FB)
+                : state.getColorArgb(tempAlphaByte);
+        int stageColor = state.getColorArgb(tempAlphaByte);
+        int scenarioColor = (scenarioAlphaByte << 24) | 0xC6D0DC;
 
-        int totalH = (showC && showName) ? 12 : 5;
-        int cy = midY - (totalH / 2);
+        if (!TemperatureConfig.CLIENT.usePixelBitmapFont.get()) {
+            int totalH = (showC ? 9 : 0) + (showName ? 6 : 0) + (showScenario ? 5 : 0);
+            int cy = midY - (totalH / 2);
 
-        if (showC) {
-            if (TemperatureConfig.CLIENT.usePixelBitmapFont.get()) {
-                PixelFont.drawOutlined(gfx, tempStr, x, cy, tempColor, alpha);
-                int ax = x + PixelFont.measure(tempStr) + 2;
+            if (showC) {
+                gfx.drawString(font, tempStr, x, cy, tempColor, true);
+                int ax = x + font.width(tempStr) + 3;
                 if (arrowDir != 0 && TemperatureConfig.CLIENT.showTrendArrow.get()) {
-                    drawPixelArrow(gfx, ax, cy + 1, arrowDir > 0, arrowDir > 0 ? 0xFFA64D : 0x62C8FF, alpha);
-                    ax += 7;
-                }
-                if (wetIcon) {
-                    drawWetDroplet(gfx, ax, cy, alpha);
+                    drawTinyChevron(gfx, ax, cy + 3, arrowDir > 0, alpha);
                     ax += 5;
                 }
-                if (comfort > 0) {
-                    drawComfortSpark(gfx, ax, cy + 1, comfort == 1 ? 0xFFB84D : 0x6EEBD8, alpha);
+                if (wetIcon) {
+                    drawWetDroplet(gfx, ax, cy + 1, alpha);
+                    ax += 6;
                 }
-            } else {
-                gfx.drawString(font, tempStr, x, cy - 1, tempColor, true);
+                if (comfort > 0) {
+                    int sparkRgb = comfort == 2 ? 0x62E8D0 : 0xF2BA5E;
+                    drawComfortSpark(gfx, ax, cy + 2, sparkRgb, alpha);
+                }
+                cy += 10;
             }
-            cy += 7;
-        }
 
-        if (showName) {
-            if (usePixel) {
-                PixelFont.drawOutlined(gfx, stageStr.toUpperCase(Locale.ROOT), x, cy, stageColor, alpha);
-            } else {
+            if (showName) {
                 gfx.pose().pushPose();
                 gfx.pose().translate(x, cy, 0);
                 gfx.pose().scale(0.5f, 0.5f, 1.0f);
-                gfx.drawString(font, stageComp, 0, 0, stageColor, true);
+                gfx.drawString(font, stageTitle, 0, 0, stageColor, true);
+                gfx.pose().popPose();
+                cy += 6;
+            }
+
+            if (showScenario) {
+                gfx.pose().pushPose();
+                gfx.pose().translate(x, cy, 0);
+                gfx.pose().scale(0.5f, 0.5f, 1.0f);
+                gfx.drawString(font, scenario, 0, 0, scenarioColor, true);
+                gfx.pose().popPose();
+            }
+        } else {
+            int totalH = (showC ? 6 : 0) + (showName ? 6 : 0) + (showScenario ? 5 : 0);
+            int cy = midY - (totalH / 2);
+
+            if (showC) {
+                PixelFont.drawShadow(gfx, tempStr, x, cy, tempColor, alpha);
+                int ax = x + PixelFont.measure(tempStr) + 3;
+                if (arrowDir != 0 && TemperatureConfig.CLIENT.showTrendArrow.get()) {
+                    drawTinyChevron(gfx, ax, cy + 1, arrowDir > 0, alpha);
+                    ax += 5;
+                }
+                if (wetIcon) {
+                    drawWetDroplet(gfx, ax, cy, alpha);
+                    ax += 6;
+                }
+                if (comfort > 0) {
+                    int sparkRgb = comfort == 2 ? 0x62E8D0 : 0xF2BA5E;
+                    drawComfortSpark(gfx, ax, cy + 1, sparkRgb, alpha);
+                }
+                cy += 7;
+            }
+
+            if (showName) {
+                if (PixelFont.isSupported(stageTitle)) {
+                    PixelFont.drawShadow(gfx, stageTitle.toUpperCase(Locale.ROOT), x, cy, stageColor, alpha);
+                } else {
+                    gfx.pose().pushPose();
+                    gfx.pose().translate(x, cy, 0);
+                    gfx.pose().scale(0.5f, 0.5f, 1.0f);
+                    gfx.drawString(font, stageTitle, 0, 0, stageColor, true);
+                    gfx.pose().popPose();
+                }
+                cy += 7;
+            }
+
+            if (showScenario) {
+                gfx.pose().pushPose();
+                gfx.pose().translate(x, cy, 0);
+                gfx.pose().scale(0.5f, 0.5f, 1.0f);
+                gfx.drawString(font, scenario, 0, 0, scenarioColor, true);
                 gfx.pose().popPose();
             }
         }
     }
 
-    private static double relativeLuminance(int rgb) {
-        double r = ((rgb >> 16) & 0xFF) / 255.0;
-        double g = ((rgb >> 8) & 0xFF) / 255.0;
-        double b = (rgb & 0xFF) / 255.0;
-        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    }
+    // Custom floating italic whisper with ZERO background box and safe alpha cutoff
+    private static void renderFlavorWhisper(GuiGraphics gfx, Font font, int sw, int sh, boolean underwater, long now) {
+        if (activeWhisperKey == null || activeWhisperKey.isEmpty() || activeWhisperStartNanos == 0L) return;
 
-    private static void drawPixelArrow(GuiGraphics gfx, int x, int y, boolean up, int rgb, double alpha) {
-        int col = ((int) (255 * alpha) << 24) | rgb;
-        int out = ((int) (200 * alpha) << 24) | 0x0C0E14;
-        if (up) {
-            gfx.fill(x + 1, y - 1, x + 4, y + 4, out);
-            gfx.fill(x - 1, y + 2, x + 6, y + 4, out);
-            gfx.fill(x + 2, y, x + 3, y + 1, col);
-            gfx.fill(x + 1, y + 1, x + 4, y + 2, col);
-            gfx.fill(x, y + 2, x + 5, y + 3, col);
+        double elapsedSec = (now - activeWhisperStartNanos) / 1_000_000_000.0;
+        double holdEnd = activeWhisperPriority ? 4.5 : 3.8;
+        double totalDur = holdEnd + 0.8;
+        if (elapsedSec < 0.0 || elapsedSec >= totalDur) return;
+
+        double fade;
+        if (elapsedSec < 0.3) {
+            double t = elapsedSec / 0.3;
+            fade = 1.0 - (1.0 - t) * (1.0 - t);
+        } else if (elapsedSec < holdEnd) {
+            fade = 1.0;
         } else {
-            gfx.fill(x - 1, y - 1, x + 6, y + 1, out);
-            gfx.fill(x + 1, y - 1, x + 4, y + 4, out);
-            gfx.fill(x, y, x + 5, y + 1, col);
-            gfx.fill(x + 1, y + 1, x + 4, y + 2, col);
-            gfx.fill(x + 2, y + 2, x + 3, y + 3, col);
+            fade = 1.0 - ((elapsedSec - holdEnd) / 0.8);
+        }
+
+        // Guard against vanilla Font treating alpha 1..3 as fully opaque 255
+        int alphaByte = (int) Math.round(Mth.clamp(fade, 0.0, 1.0) * 238.0);
+        if (alphaByte < 8) return;
+
+        Component text = Component.translatable(activeWhisperKey).withStyle(style -> style.withItalic(true));
+        int maxW = Math.max(120, Math.min(280, sw - 28));
+        List<FormattedCharSequence> lines = font.split(text, maxW);
+        int baseY = sh - (underwater ? 74 : 64) - (lines.size() - 1) * 10;
+        int color = (alphaByte << 24) | (activeWhisperColorRgb & 0xFFFFFF);
+
+        for (int i = 0; i < lines.size(); i++) {
+            FormattedCharSequence line = lines.get(i);
+            int lw = font.width(line);
+            gfx.drawString(font, line, (sw - lw) / 2, baseY + i * 10, color, true);
         }
     }
 
-    private static void drawWetDroplet(GuiGraphics gfx, int x, int y, double alpha) {
-        int dark = ((int) (220 * alpha) << 24) | 0x164E8A;
-        int light = ((int) (250 * alpha) << 24) | 0x66CCFF;
-        gfx.fill(x + 1, y, x + 2, y + 1, light);
-        gfx.fill(x, y + 1, x + 3, y + 3, dark);
-        gfx.fill(x + 1, y + 1, x + 2, y + 3, light);
-        gfx.fill(x + 1, y + 3, x + 2, y + 4, dark);
+    private static String toTitleCase(String s) {
+        if (s == null || s.isEmpty()) return "";
+        String[] words = s.toLowerCase(Locale.ROOT).split(" ");
+        StringBuilder sb = new StringBuilder();
+        for (String w : words) {
+            if (!w.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(Character.toUpperCase(w.charAt(0)));
+                if (w.length() > 1) sb.append(w.substring(1));
+            }
+        }
+        return sb.toString();
     }
 
+    // Minimal 3x2 off-white chevron with subtle 1px drop shadow
+    private static void drawTinyChevron(GuiGraphics gfx, int x, int y, boolean up, double alpha) {
+        int col = ((int) (235 * alpha) << 24) | 0xE6EBF2;
+        int sh = ((int) (170 * alpha) << 24) | 0x0C0E14;
+        if (up) {
+            gfx.fill(x + 2, y + 1, x + 3, y + 2, sh);
+            gfx.fill(x + 1, y + 2, x + 2, y + 3, sh);
+            gfx.fill(x + 3, y + 2, x + 4, y + 3, sh);
+            gfx.fill(x + 1, y, x + 2, y + 1, col);
+            gfx.fill(x, y + 1, x + 1, y + 2, col);
+            gfx.fill(x + 2, y + 1, x + 3, y + 2, col);
+        } else {
+            gfx.fill(x + 1, y + 1, x + 2, y + 2, sh);
+            gfx.fill(x + 3, y + 1, x + 4, y + 2, sh);
+            gfx.fill(x + 2, y + 2, x + 3, y + 3, sh);
+            gfx.fill(x, y, x + 1, y + 1, col);
+            gfx.fill(x + 2, y, x + 3, y + 1, col);
+            gfx.fill(x + 1, y + 1, x + 2, y + 2, col);
+        }
+    }
+
+    // Mini dark-outlined blue droplet matching Thirst Was Taken style
+    private static void drawWetDroplet(GuiGraphics gfx, int x, int y, double alpha) {
+        int out = ((int) (230 * alpha) << 24) | 0x0D0F14;
+        int body = ((int) (250 * alpha) << 24) | 0x2F8AF5;
+        int hi = ((int) (250 * alpha) << 24) | 0x8AD0FF;
+        gfx.fill(x + 1, y, x + 2, y + 1, out);
+        gfx.fill(x, y + 1, x + 3, y + 4, out);
+        gfx.fill(x + 1, y + 1, x + 2, y + 3, body);
+        gfx.fill(x + 1, y + 1, x + 2, y + 2, hi);
+    }
+
+    // Tiny cozy spark dot (gold = Hearth/Rainy Hearth, mint = Refreshed)
     private static void drawComfortSpark(GuiGraphics gfx, int x, int y, int rgb, double alpha) {
-        int out = ((int) (185 * alpha) << 24) | 0x0C0E14;
-        int col = ((int) (250 * alpha) << 24) | rgb;
-        gfx.fill(x, y, x + 3, y + 3, out);
+        int sh = ((int) (180 * alpha) << 24) | 0x0D0F14;
+        int col = ((int) (245 * alpha) << 24) | rgb;
+        gfx.fill(x + 1, y + 1, x + 4, y + 3, sh);
         gfx.fill(x + 1, y, x + 2, y + 3, col);
         gfx.fill(x, y + 1, x + 3, y + 2, col);
     }
 
-    // ==================== 1:1 RAZOR-SHARP 3x5 PIXEL FONT (4-WAY OUTLINE) ====================
+    // ==================== OPTIONAL 1:1 3x5 PIXEL FONT (CLEAN DROP SHADOW) ====================
     private static final class PixelFont {
         private static final Map<Character, int[]> GLYPHS = new HashMap<>();
         private static final Map<Character, Integer> WIDTHS = new HashMap<>();
@@ -384,7 +611,7 @@ public final class TemperatureHud {
             add('9', 3, 0b111, 0b101, 0b111, 0b001, 0b111);
             add('.', 1, 0b0, 0b0, 0b0, 0b0, 0b1);
             add('-', 3, 0b000, 0b000, 0b111, 0b000, 0b000);
-            add('°', 2, 0b11, 0b11, 0b00, 0b00, 0b00);
+            add('°', 3, 0b010, 0b101, 0b010, 0b000, 0b000);
             add(' ', 2, 0, 0, 0, 0, 0);
 
             add('A', 3, 0b010, 0b101, 0b111, 0b101, 0b101);
@@ -437,10 +664,9 @@ public final class TemperatureHud {
             return w;
         }
 
-        static void drawOutlined(GuiGraphics gfx, String s, int x, int y, int argb, double alpha) {
-            int out = ((int) (200 * alpha) << 24) | 0x0C0E14;
+        static void drawShadow(GuiGraphics gfx, String s, int x, int y, int argb, double alpha) {
+            int shadow = ((int) (190 * alpha) << 24) | 0x0C0E14;
             int cx = x;
-            // Pass 1: Crisp 4-way 1px dark outline (readable on snow/sand with zero black box!)
             for (int i = 0; i < s.length(); i++) {
                 char c = s.charAt(i);
                 int[] rows = GLYPHS.get(c);
@@ -451,17 +677,13 @@ public final class TemperatureHud {
                         for (int rx = 0; rx < w; rx++) {
                             if (((mask >> (w - 1 - rx)) & 1) == 1) {
                                 int px = cx + rx, py = y + ry;
-                                gfx.fill(px - 1, py, px, py + 1, out);
-                                gfx.fill(px + 1, py, px + 2, py + 1, out);
-                                gfx.fill(px, py - 1, px + 1, py, out);
-                                gfx.fill(px, py + 1, px + 1, py + 2, out);
+                                gfx.fill(px + 1, py + 1, px + 2, py + 2, shadow);
                             }
                         }
                     }
                 }
                 cx += w + 1;
             }
-            // Pass 2: Sharp foreground pixels
             cx = x;
             for (int i = 0; i < s.length(); i++) {
                 char c = s.charAt(i);
