@@ -1324,7 +1324,7 @@ public final class TemperaturePhysics {
             if (data.cachedChimneyFlue) return "chimney_hearth";
             if (data.indoorHeatBuildup > 0.76) return "stuffy_hearth";
             if (data.indoorHeatBuildup > 0.55) return "needs_vent";
-            if (data.cachedTorch && !hasRealCampfire && !data.cachedFurnace && !data.cachedStoveProxGt()) return "torchlit_room";
+            if (data.cachedTorch && !hasRealCampfire && !data.cachedFurnace && data.cachedStoveProx <= 0.15) return "torchlit_room";
             if (data.cachedVentilation > 0.72) return "vented_hearth";
             return outdoorAmbient < 10.0 ? "cozy_cabin" : "hearth_room";
         }
