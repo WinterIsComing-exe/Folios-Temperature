@@ -1,1 +1,6 @@
-{"exhaustion": 0.0, "message_id": "foliostemperature.hypothermia", "scaling": "never"}
+{
+  "exhaustion": 0.0,
+  "message_id": "foliostemperature.hypothermia",
+  "scaling": "never",
+  "effects": "freezing"
+}
