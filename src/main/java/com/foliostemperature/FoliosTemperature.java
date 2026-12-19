@@ -34,7 +34,6 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
-import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
@@ -54,6 +53,8 @@ import net.minecraft.world.item.PotionItem;
 import net.minecraft.world.item.UseAnim;
 import net.minecraft.world.item.alchemy.PotionContents;
 import net.minecraft.world.item.alchemy.Potions;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
@@ -61,7 +62,6 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.BrewingStandBlock;
 import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.LayeredCauldronBlock;
-import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -71,7 +71,6 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModContainer;
-import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.loading.FMLEnvironment;
@@ -87,7 +86,6 @@ import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerWakeUpEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
-import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
@@ -97,17 +95,19 @@ import net.neoforged.neoforge.registries.NeoForgeRegistries;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 @Mod(FoliosTemperature.MODID)
@@ -132,6 +132,9 @@ public class FoliosTemperature {
     }
 
     // ==================== 1. CONFIG ====================
+    public enum WhisperMode { ALL, IMPORTANT_ONLY, OFF }
+    public enum HudMode { FULL, MINIMAL, HIDDEN }
+
     public static final class TemperatureConfig {
         public static final ModConfigSpec COMMON_SPEC;
         public static final Common COMMON;
@@ -150,6 +153,7 @@ public class FoliosTemperature {
         public static final class Common {
             public final ModConfigSpec.BooleanValue enableMod;
             public final ModConfigSpec.IntValue gracePeriodSeconds;
+            public final ModConfigSpec.IntValue corpseRunGraceSeconds;
             public final ModConfigSpec.DoubleValue tempChangeSpeedMultiplier;
 
             public final ModConfigSpec.DoubleValue seasonStrength;
@@ -160,6 +164,7 @@ public class FoliosTemperature {
 
             public final ModConfigSpec.BooleanValue enableArmorInsulation;
             public final ModConfigSpec.BooleanValue enableMetalSunHeat;
+            public final ModConfigSpec.BooleanValue enableEnchantmentSynergy;
             public final ModConfigSpec.BooleanValue enableAcclimatization;
             public final ModConfigSpec.DoubleValue acclimationSpeedMultiplier;
             public final ModConfigSpec.BooleanValue enableThermalShock;
@@ -189,8 +194,10 @@ public class FoliosTemperature {
             Common(ModConfigSpec.Builder b) {
                 b.push("general");
                 enableMod = b.comment("Master toggle for Folio's Temperature.").define("enableMod", true);
-                gracePeriodSeconds = b.comment("Grace seconds on first join or death respawn.")
+                gracePeriodSeconds = b.comment("Grace seconds on first join.")
                         .defineInRange("gracePeriodSeconds", 30, 0, 300);
+                corpseRunGraceSeconds = b.comment("Grace seconds on real death respawn (supports Corpse mod runs).")
+                        .defineInRange("corpseRunGraceSeconds", 60, 0, 300);
                 tempChangeSpeedMultiplier = b.comment("Global multiplier for thermal shift speed.")
                         .defineInRange("tempChangeSpeedMultiplier", 1.0, 0.1, 5.0);
                 b.pop();
@@ -204,21 +211,22 @@ public class FoliosTemperature {
                 b.pop();
 
                 b.push("adaptation");
-                enableArmorInsulation = b.comment("Leather/fur insulates cold & blocks powder snow; Netherite resists Nether ambient heat.").define("enableArmorInsulation", true);
-                enableMetalSunHeat = b.comment("Metal armor traps slight extra heat only in open blazing midday sun.").define("enableMetalSunHeat", true);
+                enableArmorInsulation = b.comment("Leather/fur insulates cold & blocks powder snow; Netherite resists Nether heat; Alex's Mobs biome gear synergies.").define("enableArmorInsulation", true);
+                enableMetalSunHeat = b.comment("Iron/Gold/Netherite armor traps slight extra heat only in open blazing midday sun (Diamond excluded).").define("enableMetalSunHeat", true);
+                enableEnchantmentSynergy = b.comment("Fire Protection cools ambient heat/Nether stress; Frost Walker softens ice chill; Respiration softens high-peak air.").define("enableEnchantmentSynergy", true);
                 enableAcclimatization = b.comment("Gradually adapt tolerance to snow/winter or desert/summer over days of real exposure.").define("enableAcclimatization", true);
                 acclimationSpeedMultiplier = b.comment("Speed multiplier for acclimatization adaptation.")
                         .defineInRange("acclimationSpeedMultiplier", 1.0, 0.0, 5.0);
-                enableThermalShock = b.comment("Sudden extreme climate/dimension jumps briefly trigger thermal shock.").define("enableThermalShock", true);
+                enableThermalShock = b.comment("Sudden extreme dimension jumps or icy-water plunges trigger brief thermal shock.").define("enableThermalShock", true);
                 b.pop();
 
                 b.push("gameplay");
                 enablePunishments = b.comment("Enable graduated thermal effects and collapse regen slowdown.").define("enablePunishments", true);
-                enableComfortRewards = b.comment("Enable Hearth, Rainy/Snowy Hearth, Fresh Air, and Refreshed bonuses.").define("enableComfortRewards", true);
+                enableComfortRewards = b.comment("Enable Hearth, Rainy/Snowy Hearth, Home Hearth, Hot Springs, Fresh Air, and Refreshed bonuses.").define("enableComfortRewards", true);
                 enableComfortStreaks = b.comment("Staying Balanced steadily for 60s+ grants Thriving hunger grace.").define("enableComfortStreaks", true);
-                enableStuffyPenalties = b.comment("Very stuffy unvented rooms pause Hearth regen until vented.").define("enableStuffyPenalties", true);
+                enableStuffyPenalties = b.comment("Very stuffy unvented rooms pause Hearth regen until vented by a chimney, trapdoor, or suction fan.").define("enableStuffyPenalties", true);
                 enableAlcoholEffects = b.comment("Alcohol creates brief false warmth while increasing cold heat loss.").define("enableAlcoholEffects", true);
-                enableFunGimmicks = b.comment("Enable shake-off water, cauldron rinse, warming hands, bed warmth, spicy food, shared fire, and snowball cooling.").define("enableFunGimmicks", true);
+                enableFunGimmicks = b.comment("Enable shake-off water, cauldron rinse, warming hands, bed warmth, spicy food, shared fire, hot springs, and snowball cooling.").define("enableFunGimmicks", true);
                 enableHeatstrokeNausea = b.comment("Enable mild nausea wobble during Heatstroke (off by default).").define("enableHeatstrokeNausea", false);
                 enablePeriodicDamage = b.comment("Enable periodic damage at Critical Cold or Critical Heat.").define("enablePeriodicDamage", true);
                 damageAmount = b.comment("Damage per pulse in HP (2.0 = 1 heart).").defineInRange("damageAmount", 1.5, 0.5, 10.0);
@@ -236,14 +244,16 @@ public class FoliosTemperature {
                 b.push("compatibility");
                 enableSereneSeasonsCompat = b.comment("Soft compatibility with Serene Seasons / Plus.").define("enableSereneSeasonsCompat", true);
                 enableThirstCompat = b.comment("Soft compatibility with Thirst Was Taken.").define("enableThirstCompat", true);
-                enableCreateCompat = b.comment("Soft compatibility with Create Blaze Burners and Encased Fans.").define("enableCreateCompat", true);
-                enableCuriosCompat = b.comment("Soft compatibility with Curios API (belt-mounted Traveler's Lantern warmth).").define("enableCuriosCompat", true);
+                enableCreateCompat = b.comment("Soft compatibility with Create Blaze Burners and Encased Fans (blowing + suction venting).").define("enableCreateCompat", true);
+                enableCuriosCompat = b.comment("Soft compatibility with Curios API (tiered belt-mounted Traveler's Lantern warmth).").define("enableCuriosCompat", true);
                 b.pop();
             }
         }
 
         public static final class Client {
             public final ModConfigSpec.BooleanValue hudEnabled;
+            public final ModConfigSpec.EnumValue<HudMode> hudMode;
+            public final ModConfigSpec.EnumValue<WhisperMode> whisperMode;
             public final ModConfigSpec.IntValue hudXOffset;
             public final ModConfigSpec.IntValue hudYOffset;
             public final ModConfigSpec.BooleanValue showCelsius;
@@ -254,6 +264,7 @@ public class FoliosTemperature {
             public final ModConfigSpec.BooleanValue showTargetPip;
             public final ModConfigSpec.BooleanValue fadeWhenBalanced;
             public final ModConfigSpec.BooleanValue enableAvatarExpressions;
+            public final ModConfigSpec.BooleanValue enableExtremeHudBlink;
             public final ModConfigSpec.BooleanValue enableWetnessChip;
             public final ModConfigSpec.BooleanValue enableExactDrainMetrics;
             public final ModConfigSpec.BooleanValue enableItemTooltips;
@@ -261,6 +272,8 @@ public class FoliosTemperature {
             Client(ModConfigSpec.Builder b) {
                 b.push("hud");
                 hudEnabled = b.comment("Render the temperature HUD beside the hotbar.").define("hudEnabled", true);
+                hudMode = b.comment("HUD density: FULL, MINIMAL (avatar+bars+C), or HIDDEN.").defineEnum("hudMode", HudMode.FULL);
+                whisperMode = b.comment("Whisper verbosity: ALL, IMPORTANT_ONLY, or OFF.").defineEnum("whisperMode", WhisperMode.ALL);
                 hudXOffset = b.comment("Horizontal pixel offset from right of hotbar.").defineInRange("hudXOffset", 0, -500, 500);
                 hudYOffset = b.comment("Vertical pixel offset.").defineInRange("hudYOffset", 0, -500, 500);
                 showCelsius = b.comment("Show Celsius readout beside the bars.").define("showCelsius", true);
@@ -271,8 +284,9 @@ public class FoliosTemperature {
                 showTargetPip = b.comment("Show subtle target drift tick inside the active bar.").define("showTargetPip", true);
                 fadeWhenBalanced = b.comment("Slightly soften HUD opacity when comfortably Balanced and steady.").define("fadeWhenBalanced", false);
                 enableAvatarExpressions = b.comment("Show frost, sweat, breath, flame, steam, rain, and sparkle cues on the Avatar.").define("enableAvatarExpressions", true);
+                enableExtremeHudBlink = b.comment("Blink the HUD frame and warning dot in extreme cold/heat (replaces fullscreen vignette).").define("enableExtremeHudBlink", true);
                 enableWetnessChip = b.comment("Show wetness percentage chip while damp outside water.").define("enableWetnessChip", true);
-                enableExactDrainMetrics = b.comment("Show exact hunger drain interval (e.g. -1/20s) on chips.").define("enableExactDrainMetrics", true);
+                enableExactDrainMetrics = b.comment("Show exact hunger drain interval (adjusted for cold adaptation) on chips.").define("enableExactDrainMetrics", true);
                 enableItemTooltips = b.comment("Show short thermal tags on warming/cooling/spicy/insulated items.").define("enableItemTooltips", true);
                 b.pop();
             }
@@ -329,27 +343,6 @@ public class FoliosTemperature {
             return c < NEUTRAL_C ? CRITICAL_HYPOTHERMIA : CRITICAL_HYPERTHERMIA;
         }
 
-        public static double toNormalized(double c) {
-            if (!Double.isFinite(c)) return 0.5;
-            if (c <= NEUTRAL_C) return Mth.clamp(((c - MIN_DISPLAY_C) / (NEUTRAL_C - MIN_DISPLAY_C)) * 0.5, 0.0, 0.5);
-            return Mth.clamp(0.5 + ((c - NEUTRAL_C) / (MAX_DISPLAY_C - NEUTRAL_C)) * 0.5, 0.5, 1.0);
-        }
-
-        private static final double[] STOP_POS = {0.00, 0.13, 0.27, 0.39, 0.50, 0.62, 0.74, 0.87, 1.00};
-        private static final int[] STOP_COLORS = {
-                0xEBFBFF, 0x5EC8FF, 0x2078FF, 0x16C4B4, 0x32D15A, 0xF5CE2E, 0xFF7F1F, 0xEB2828, 0xA30B2E
-        };
-
-        public static int sampleMasterGradient(double norm) {
-            double t = Mth.clamp(norm, 0.0, 1.0);
-            for (int i = 0; i < STOP_POS.length - 1; i++) {
-                if (t <= STOP_POS[i + 1]) {
-                    return lerpRgb(STOP_COLORS[i], STOP_COLORS[i + 1], (t - STOP_POS[i]) / (STOP_POS[i + 1] - STOP_POS[i]));
-                }
-            }
-            return STOP_COLORS[STOP_COLORS.length - 1];
-        }
-
         public static int lerpRgb(int c1, int c2, double t) {
             double f = Mth.clamp(t, 0.0, 1.0);
             int r = (int) Math.round(((c1 >> 16) & 0xFF) + (((c2 >> 16) & 0xFF) - ((c1 >> 16) & 0xFF)) * f);
@@ -365,7 +358,8 @@ public class FoliosTemperature {
 
     // ==================== 3. SHARED ITEM CLASSIFICATION (PHYSICS + TOOLTIPS) ====================
     public enum ItemTempTag {
-        NONE, WARMING, COOLING, SPICY, ALCOHOL, INSULATED, HEAT_TRAPPING, POCKET_WARMER, COOL_PACK
+        NONE, WARMING, COOLING, SPICY, ALCOHOL, INSULATED, HEAT_TRAPPING, NETHER_WARD,
+        POCKET_WARMER, COOL_PACK, FROST_GEAR, HEAT_GEAR
     }
 
     public static ItemTempTag classifyItemTag(ItemStack stack) {
@@ -380,15 +374,21 @@ public class FoliosTemperature {
             return ItemTempTag.COOL_PACK;
         }
 
-        String id = item.getDescriptionId().toLowerCase(Locale.ROOT);
+        String id = BuiltInRegistries.ITEM.getKey(item).toString().toLowerCase(Locale.ROOT);
         List<String> t = tokenize(id);
 
         if (item instanceof ArmorItem armor) {
+            if (id.contains("froststalker_helmet")) return ItemTempTag.FROST_GEAR;
+            if (id.contains("crocodile_chestplate") || id.contains("roadrunner_boots")) return ItemTempTag.HEAT_GEAR;
+            if (armor.getMaterial().is(ArmorMaterials.NETHERITE)) return ItemTempTag.NETHER_WARD;
             if (isInsulatingArmor(armor, t)) return ItemTempTag.INSULATED;
-            if (isMetalArmor(armor)) return ItemTempTag.HEAT_TRAPPING;
+            if (isSunHeatingMetalArmor(armor)) return ItemTempTag.HEAT_TRAPPING;
             return ItemTempTag.NONE;
         }
-        if (hasAnyToken(t, "lantern", "torch") && !stack.has(DataComponents.FOOD)) {
+
+        // Exclude non-heat light sources like sea_lantern / redstone_torch
+        if (!stack.has(DataComponents.FOOD) && hasAnyToken(t, "lantern", "torch")
+                && !id.contains("sea_lantern") && !id.contains("redstone_torch") && !id.contains("jack_o_lantern")) {
             return ItemTempTag.POCKET_WARMER;
         }
 
@@ -404,10 +404,18 @@ public class FoliosTemperature {
 
         if (item == Items.MILK_BUCKET) return ItemTempTag.NONE;
 
+        // Strictly gate food/drink classification to actually edible/drinkable items!
+        // Prevents seeds, empty tankards, blocks, and Display Delight decor from getting fake food tags.
+        UseAnim anim = stack.getUseAnimation();
+        boolean edibleOrDrinkable = stack.has(DataComponents.FOOD)
+                || anim == UseAnim.EAT || anim == UseAnim.DRINK;
+        if (!edibleOrDrinkable) return ItemTempTag.NONE;
+
+        // Order matters: check non-alcoholic icy/hot/spicy explicitly before Brewin' And Chewin' mug catch-all!
         if (isIcyFood(t, id)) return ItemTempTag.COOLING;
-        if (isAlcoholDrink(t, id)) return ItemTempTag.ALCOHOL;
         if (isSpicyFood(t)) return ItemTempTag.SPICY;
         if (isHotDrinkOrStew(stack, t)) return ItemTempTag.WARMING;
+        if (isAlcoholDrink(t, id)) return ItemTempTag.ALCOHOL;
         if (isColdDrinkOrFruit(stack, t)) return ItemTempTag.COOLING;
         return ItemTempTag.NONE;
     }
@@ -417,26 +425,30 @@ public class FoliosTemperature {
         return hasAnyToken(t, "wool", "fur", "parka", "coat", "scarf", "pelt", "fleece", "knit", "winter", "thermal", "cloak");
     }
 
-    private static boolean isMetalArmor(ArmorItem armor) {
+    /** True conductive metals that heat up in open blazing midday sun (Diamond intentionally excluded). */
+    private static boolean isSunHeatingMetalArmor(ArmorItem armor) {
         return armor.getMaterial().is(ArmorMaterials.IRON)
-                || armor.getMaterial().is(ArmorMaterials.DIAMOND)
                 || armor.getMaterial().is(ArmorMaterials.GOLD)
                 || armor.getMaterial().is(ArmorMaterials.NETHERITE);
     }
 
     private static boolean isIcyFood(List<String> t, String id) {
+        // Fixed operator precedence: root_beer and ginger_beer are NOT ice cream!
+        if (hasAdjacentTokens(t, "root", "beer") || hasAdjacentTokens(t, "ginger", "beer")) {
+            return false;
+        }
         return hasAnyToken(t, "iced", "popsicle", "sorbet", "slush", "slushie", "smoothie",
-                "milkshake", "sherbet", "gelato", "snowcone", "root") && hasAnyToken(t, "beer")
-                || hasAnyToken(t, "iced", "popsicle", "sorbet", "slush", "slushie", "smoothie",
                 "milkshake", "sherbet", "gelato", "snowcone")
                 || hasAdjacentTokens(t, "ice", "cream")
-                || id.endsWith(".ice");
+                || id.endsWith(":ice");
     }
 
     private static boolean isAlcoholDrink(List<String> t, String id) {
         if (hasAdjacentTokens(t, "root", "beer") || hasAdjacentTokens(t, "ginger", "beer")) return false;
+        if (hasAdjacentTokens(t, "hard", "cider")) return true;
         if (hasAnyToken(t, "vodka", "mead", "rum", "stout", "grog", "whiskey", "brandy",
-                "wine", "sake", "ale", "liquor", "gin", "beer", "booze", "bourbon", "tequila", "absinthe")) {
+                "wine", "sake", "suigei", "ale", "liquor", "gin", "beer", "booze",
+                "bourbon", "tequila", "absinthe", "moonshine")) {
             return true;
         }
         return hasAdjacentTokens(t, "bloody", "mary")
@@ -469,6 +481,7 @@ public class FoliosTemperature {
     }
 
     private static boolean isColdDrinkOrFruit(ItemStack stack, List<String> t) {
+        if (hasAdjacentTokens(t, "hard", "cider")) return false;
         return stack.is(TemperatureCalculator.COOLING_FOODS)
                 || stack.is(Items.MELON_SLICE)
                 || hasAnyToken(t, "juice", "water", "lemonade", "soda", "cola", "cider", "squash",
@@ -480,6 +493,9 @@ public class FoliosTemperature {
         public static final DeferredRegister<AttachmentType<?>> ATTACHMENT_TYPES =
                 DeferredRegister.create(NeoForgeRegistries.ATTACHMENT_TYPES, MODID);
 
+        /** Reliable server-side map so death tips survive .copyOnDeath() Codec serialization. */
+        public static final Map<UUID, Integer> PENDING_DEATH_TIPS = new ConcurrentHashMap<>();
+
         public static final Supplier<AttachmentType<PlayerTempData>> PLAYER_TEMP =
                 ATTACHMENT_TYPES.register("player_temp",
                         () -> AttachmentType.builder(PlayerTempData::new)
@@ -490,6 +506,7 @@ public class FoliosTemperature {
         public static PlayerTempData get(ServerPlayer player) { return player.getData(PLAYER_TEMP); }
 
         public static void syncToClient(ServerPlayer player, PlayerTempData data) {
+            data.lastSyncTick = player.tickCount;
             data.lastSyncedTemp = data.bodyTemp;
             data.lastSyncedScenario = data.scenarioTag;
             data.lastSyncedEffect = data.effectHintKey;
@@ -504,11 +521,18 @@ public class FoliosTemperature {
             data.lastSyncedRain = data.cachedInRain;
             data.lastSyncedSnow = data.cachedInSnow;
             data.lastSyncedStreak = data.comfortStreakActive;
+            data.lastSyncedBurning = data.cachedBurningNow;
+            data.lastSyncedHotSpring = data.cachedInHotSpring;
+            data.lastSyncedInSwim = data.cachedInSwim;
+            data.lastSyncedHomeHearth = data.cachedHomeHearth;
+            data.lastSyncedHuddle = data.cachedHuddleActive;
+            data.lastSyncedSuctionVent = data.cachedFanSuctionVent;
 
             boolean enabled = TemperatureConfig.COMMON.enableMod.get();
             int stuffyPct = Mth.clamp((int) Math.round(data.indoorHeatBuildup * 100.0), 0, 100);
             boolean fireRes = player.hasEffect(MobEffects.FIRE_RESISTANCE);
             boolean conduit = player.hasEffect(MobEffects.CONDUIT_POWER);
+            double coldDrainFactor = data.acclimation < -0.2 ? (1.0 + data.acclimation * 0.25) : 1.0;
 
             PacketDistributor.sendToPlayer(player, new TempSyncPayload(
                     enabled, data.bodyTemp, data.targetTemp, data.wetness, data.ratePerSec,
@@ -519,7 +543,10 @@ public class FoliosTemperature {
                     data.acclimation, Math.max(0, data.shockTicks), data.shockSign,
                     data.comfortStreakActive, Math.max(0, data.alcoholTicks), data.armorStatus,
                     Math.max(0, data.freshAirTicks), data.cachedInRain, data.cachedInSnow,
-                    TemperatureCompat.isThirstActive(), TemperatureConfig.COMMON.enablePeriodicDamage.get()));
+                    TemperatureCompat.isThirstActive(), TemperatureConfig.COMMON.enablePeriodicDamage.get(),
+                    data.cachedBurningNow, data.cachedInHotSpring, data.cachedInSwim,
+                    data.cachedHomeHearth, data.cachedHuddleActive, data.cachedFanSuctionVent,
+                    coldDrainFactor));
         }
 
         public static void sendWhisper(ServerPlayer player, String fullKey, int rgb, boolean priority) {
@@ -527,7 +554,7 @@ public class FoliosTemperature {
         }
 
         public static void registerPayloads(RegisterPayloadHandlersEvent event) {
-            PayloadRegistrar r = event.registrar("6");
+            PayloadRegistrar r = event.registrar("7");
             r.playToClient(TempSyncPayload.TYPE, TempSyncPayload.STREAM_CODEC, TemperatureData::handleSync);
             r.playToClient(TempWhisperPayload.TYPE, TempWhisperPayload.STREAM_CODEC, TemperatureData::handleWhisper);
         }
@@ -540,11 +567,11 @@ public class FoliosTemperature {
             ctx.enqueueWork(() -> ClientCache.pushWhisper(p.langKey(), p.colorRgb(), p.priority()));
         }
 
-        // Two compact sub-records keep DFU RecordCodecBuilder well below its 16-field limit.
         public record SaveCore(
                 double bodyTemp, double wetness, int graceTicks, boolean initialized,
                 int foodBuffKind, double foodBuffTemp, int foodBuffTicks, int foodBuffMaxTicks,
-                int spicyPhase2Ticks, int comfortType, int comfortTicks, int comfortMaxTicks
+                int spicyPhase2Ticks, int comfortType, int comfortTicks, int comfortMaxTicks,
+                int mealTicks
         ) {
             public static final Codec<SaveCore> CODEC = RecordCodecBuilder.create(i -> i.group(
                     Codec.DOUBLE.optionalFieldOf("bodyTemp", TemperatureState.NEUTRAL_C).forGetter(SaveCore::bodyTemp),
@@ -558,7 +585,8 @@ public class FoliosTemperature {
                     Codec.INT.optionalFieldOf("spicyPhase2Ticks", 0).forGetter(SaveCore::spicyPhase2Ticks),
                     Codec.INT.optionalFieldOf("comfortType", 0).forGetter(SaveCore::comfortType),
                     Codec.INT.optionalFieldOf("comfortTicks", 0).forGetter(SaveCore::comfortTicks),
-                    Codec.INT.optionalFieldOf("comfortMaxTicks", 500).forGetter(SaveCore::comfortMaxTicks)
+                    Codec.INT.optionalFieldOf("comfortMaxTicks", 500).forGetter(SaveCore::comfortMaxTicks),
+                    Codec.INT.optionalFieldOf("mealTicks", 0).forGetter(SaveCore::mealTicks)
             ).apply(i, SaveCore::new));
         }
 
@@ -590,7 +618,7 @@ public class FoliosTemperature {
         public static final class PlayerTempData {
             public static final Codec<PlayerTempData> CODEC = RecordCodecBuilder.create(i -> i.group(
                     SaveCore.CODEC.optionalFieldOf("core",
-                            new SaveCore(TemperatureState.NEUTRAL_C, 0.0, -1, false, 0, 0.0, 0, 500, 0, 0, 0, 500))
+                            new SaveCore(TemperatureState.NEUTRAL_C, 0.0, -1, false, 0, 0.0, 0, 500, 0, 0, 0, 500, 0))
                             .forGetter(PlayerTempData::toSaveCore),
                     SaveExt.CODEC.optionalFieldOf("ext",
                             new SaveExt(0, 0.0, 0.0, 0.0, 18.0, 0, 0, 0, 0, false, false, 0, 0, false))
@@ -599,21 +627,25 @@ public class FoliosTemperature {
 
             public double bodyTemp, targetTemp, wetness, ratePerSec, foodBuffTemp;
             public int graceTicks, foodBuffTicks, foodBuffMaxTicks = 500, comfortTicks, comfortType, comfortMaxTicks = 500;
+            public int mealTicks; // Separate mild solid-meal warmth so cooked steak never deletes Cool Drink!
             public boolean initialized;
 
             public double acclimation, recentAmbientAvg = 18.0;
             public int comfortStreakTicks, alcoholTicks, shockTicks, shockSign, freshAirTicks;
-            public int suppressThirstDrinkTicks, pendingDeathTip;
-            public boolean comfortStreakActive, wasStuffy;
+            public int suppressThirstDrinkTicks, lastRescanTick = -100, lastSyncTick = -100;
+            public boolean comfortStreakActive, wasStuffy, corpseRunGrace;
 
-            // Spatial caches (staggered every 10 ticks + instant invalidation on interact/teleport)
+            // Spatial caches (staggered every 10 ticks + throttled invalidation on interact/teleport)
             public BlockPos lastScanPos;
             public ShelterKind shelterKind = ShelterKind.OPEN;
             public double cachedShelter, cachedOpenSides = 1.0, cachedVentilation = 1.0;
             public double cachedOpeningLeak, cachedGlassRoof;
             public boolean cachedHasShade, cachedHasRoof, cachedOpenDoor, cachedHasDoorOrGlass;
-            public boolean cachedInRain, cachedInSnow;
+            public boolean cachedInRain, cachedInSnow, cachedChimneyFlue, cachedHomeHearth;
+            public boolean cachedOnBisonFur, cachedInSableShip;
+            public boolean cachedBurningNow, cachedInHotSpring, cachedInSwim, cachedHuddleActive;
             public int cachedNearbyPlayers;
+            public int postRainCoolTicks;
 
             // Strictly separated heat, cold & Create fan caches
             public double cachedCampfireProx, cachedSoulCampfireProx, cachedStoveProx;
@@ -621,16 +653,19 @@ public class FoliosTemperature {
             public double cachedCampfireHeat, cachedLavaHeat, cachedFireHeat, cachedMagmaHeat, cachedMildHeat, cachedColdHeat;
             public double cachedFanHeat, cachedFanWind;
             public int cachedFanKind; // 0 none, 1 hot, 2 water-cool, 3 ice, 4 wind
-            public boolean cachedFurnace, cachedBlastFurnace, cachedSmoker, cachedBrewing, cachedCandle, cachedBlazeBurner;
+            public boolean cachedFanSuctionVent;
+            public boolean cachedFurnace, cachedBlastFurnace, cachedSmoker, cachedBrewing, cachedCandle;
+            public boolean cachedBlazeBurner, cachedHeatingCask, cachedIceCrate;
 
-            // Armor insulation snapshot
+            // Armor & enchantment snapshot
             public double armorColdBonus, armorMetalSunHeat, armorNetherShield, armorWindBlock;
-            public boolean hasInsulatedBoots;
-            public int armorStatus; // 0 none, 1 cold-insul, 2 metal-sun, 3 nether-ward
+            public double enchantHeatShield, enchantColdComfort, alexGearShift;
+            public boolean hasInsulatedBoots, hasRoadrunnerBoots;
+            public int armorStatus; // 0 none, 1 cold-insul, 2 metal-sun, 3 nether-ward, 4 frost-gear, 5 heat-gear
 
             // Trapped room air & daily-life biology state
             public double roomTempOffset, indoorHeatBuildup, lastWindFactor;
-            public boolean wasInWater, wasOnFire, wasOnGround = true, wasCrouching, wasRaining;
+            public boolean wasInWater, wasInHotSpring, wasOnFire, wasOnGround = true, wasCrouching, wasRaining;
             public int postSwimTicks, bedWarmthTicks, spicyPhase2Ticks, warmingHandsTicks;
             public int shakeCount, shakeWindowTicks, foodBuffKind;
             public int loginTicks, globalWhisperCd, lastSeasonBucket = 99;
@@ -646,13 +681,15 @@ public class FoliosTemperature {
             public String lastSyncedScenario = "", lastSyncedEffect = "";
             public int lastSyncedEnvBadge, lastSyncedComfort, lastSyncedFoodKind, lastSyncedShock, lastSyncedArmorStatus;
             public boolean lastSyncedFreshAir, lastSyncedAlcohol, lastSyncedRain, lastSyncedSnow, lastSyncedStreak;
+            public boolean lastSyncedBurning, lastSyncedHotSpring, lastSyncedInSwim, lastSyncedHomeHearth;
+            public boolean lastSyncedHuddle, lastSyncedSuctionVent;
 
             public final Map<String, Integer> flavorCooldowns = new HashMap<>();
             public final Deque<String> recentFlavors = new ArrayDeque<>();
 
             // Detailed °C debug snapshot
             public double dbgBiome, dbgSeason, dbgTime, dbgAltitude, dbgWetnessEffect, dbgActivity;
-            public double dbgBlockNet, dbgArmorEffect, dbgAcclimEffect, dbgFanEffect, dbgAmbient = 20.0;
+            public double dbgBlockNet, dbgArmorEffect, dbgEnchantEffect, dbgAcclimEffect, dbgFanEffect, dbgAmbient = 20.0;
             public double dbgRoomAir, dbgLeakPull;
 
             public PlayerTempData() {
@@ -676,6 +713,7 @@ public class FoliosTemperature {
                 this.comfortType = c.comfortType();
                 this.comfortTicks = Math.max(0, c.comfortTicks());
                 this.comfortMaxTicks = Math.max(1, c.comfortMaxTicks());
+                this.mealTicks = Math.max(0, c.mealTicks());
 
                 this.bedWarmthTicks = Math.max(0, e.bedWarmthTicks());
                 this.roomTempOffset = Double.isFinite(e.roomTempOffset()) ? Mth.clamp(e.roomTempOffset(), -7.5, 6.5) : 0.0;
@@ -698,7 +736,7 @@ public class FoliosTemperature {
             private SaveCore toSaveCore() {
                 return new SaveCore(bodyTemp, wetness, graceTicks, initialized,
                         foodBuffKind, foodBuffTemp, foodBuffTicks, foodBuffMaxTicks,
-                        spicyPhase2Ticks, comfortType, comfortTicks, comfortMaxTicks);
+                        spicyPhase2Ticks, comfortType, comfortTicks, comfortMaxTicks, mealTicks);
             }
 
             private SaveExt toSaveExt() {
@@ -738,8 +776,10 @@ public class FoliosTemperature {
                 if (globalWhisperCd > 0) globalWhisperCd--;
                 if (scenarioOverrideTicks > 0) scenarioOverrideTicks--;
                 if (postSwimTicks > 0) postSwimTicks--;
+                if (postRainCoolTicks > 0) postRainCoolTicks--;
                 if (bedWarmthTicks > 0) bedWarmthTicks--;
                 if (alcoholTicks > 0) alcoholTicks--;
+                if (mealTicks > 0) mealTicks--;
                 if (shockTicks > 0) {
                     shockTicks--;
                     if (shockTicks == 0) shockSign = 0;
@@ -766,6 +806,7 @@ public class FoliosTemperature {
                 roomTempOffset = 0.0;
                 indoorHeatBuildup = 0.0;
                 wasInWater = false;
+                wasInHotSpring = false;
                 wasOnFire = false;
                 wasStuffy = false;
                 postSwimTicks = 0;
@@ -774,9 +815,18 @@ public class FoliosTemperature {
                 shakeWindowTicks = 0;
                 cachedInRain = false;
                 cachedInSnow = false;
+                cachedChimneyFlue = false;
+                cachedHomeHearth = false;
+                cachedOnBisonFur = false;
+                cachedInSableShip = false;
+                cachedBurningNow = false;
+                cachedInHotSpring = false;
+                cachedInSwim = false;
+                cachedHuddleActive = false;
                 cachedFanKind = 0;
                 cachedFanHeat = 0.0;
                 cachedFanWind = 0.0;
+                cachedFanSuctionVent = false;
             }
 
             public void resetVolatileOnDeath() {
@@ -787,6 +837,7 @@ public class FoliosTemperature {
                 foodBuffTicks = 0;
                 foodBuffMaxTicks = 500;
                 foodBuffKind = 0;
+                mealTicks = 0;
                 spicyPhase2Ticks = 0;
                 comfortTicks = 0;
                 comfortType = 0;
@@ -798,7 +849,7 @@ public class FoliosTemperature {
                 shockTicks = 0;
                 shockSign = 0;
                 freshAirTicks = 0;
-                acclimation *= 0.25; // retain faint adaptation memory? Gentle reset on death
+                acclimation *= 0.25;
                 prevShivering = false;
                 prevSweating = false;
                 damageTimer = 0;
@@ -816,7 +867,8 @@ public class FoliosTemperature {
                 effectHintKey = "";
                 envBadgeId = 0;
                 clearSpatialRuntime();
-                graceTicks = TemperatureConfig.COMMON.gracePeriodSeconds.get() * 20;
+                graceTicks = TemperatureConfig.COMMON.corpseRunGraceSeconds.get() * 20;
+                corpseRunGrace = true;
             }
         }
 
@@ -829,7 +881,10 @@ public class FoliosTemperature {
                 double acclimation, int shockTicks, int shockSign,
                 boolean comfortStreakActive, int alcoholTicks, int armorStatus,
                 int freshAirTicks, boolean inRain, boolean inSnow,
-                boolean thirstLoaded, boolean periodicDamageEnabled
+                boolean thirstLoaded, boolean periodicDamageEnabled,
+                boolean burningNow, boolean inHotSpring, boolean inSwim,
+                boolean homeHearth, boolean huddleActive, boolean suctionVented,
+                double coldDrainFactor
         ) implements CustomPacketPayload {
             public static final Type<TempSyncPayload> TYPE =
                     new Type<>(ResourceLocation.fromNamespaceAndPath(MODID, "temp_sync"));
@@ -865,6 +920,13 @@ public class FoliosTemperature {
                         b.writeBoolean(p.inSnow());
                         b.writeBoolean(p.thirstLoaded());
                         b.writeBoolean(p.periodicDamageEnabled());
+                        b.writeBoolean(p.burningNow());
+                        b.writeBoolean(p.inHotSpring());
+                        b.writeBoolean(p.inSwim());
+                        b.writeBoolean(p.homeHearth());
+                        b.writeBoolean(p.huddleActive());
+                        b.writeBoolean(p.suctionVented());
+                        b.writeDouble(p.coldDrainFactor());
                     },
                     b -> new TempSyncPayload(
                             b.readBoolean(), b.readDouble(), b.readDouble(), b.readDouble(), b.readDouble(),
@@ -875,7 +937,10 @@ public class FoliosTemperature {
                             b.readDouble(), b.readVarInt(), b.readVarInt(),
                             b.readBoolean(), b.readVarInt(), b.readVarInt(),
                             b.readVarInt(), b.readBoolean(), b.readBoolean(),
-                            b.readBoolean(), b.readBoolean())
+                            b.readBoolean(), b.readBoolean(),
+                            b.readBoolean(), b.readBoolean(), b.readBoolean(),
+                            b.readBoolean(), b.readBoolean(), b.readBoolean(),
+                            b.readDouble())
             );
             @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
         }
@@ -925,6 +990,13 @@ public class FoliosTemperature {
             public static volatile boolean inSnow = false;
             public static volatile boolean thirstLoaded = false;
             public static volatile boolean periodicDamageEnabled = true;
+            public static volatile boolean burningNow = false;
+            public static volatile boolean inHotSpring = false;
+            public static volatile boolean inSwim = false;
+            public static volatile boolean homeHearth = false;
+            public static volatile boolean huddleActive = false;
+            public static volatile boolean suctionVented = false;
+            public static volatile double coldDrainFactor = 1.0;
 
             public static volatile String whisperKey = "";
             public static volatile int whisperColorRgb = 0xD2DCE8;
@@ -964,6 +1036,13 @@ public class FoliosTemperature {
                 inSnow = p.inSnow();
                 thirstLoaded = p.thirstLoaded();
                 periodicDamageEnabled = p.periodicDamageEnabled();
+                burningNow = p.burningNow();
+                inHotSpring = p.inHotSpring();
+                inSwim = p.inSwim();
+                homeHearth = p.homeHearth();
+                huddleActive = p.huddleActive();
+                suctionVented = p.suctionVented();
+                coldDrainFactor = p.coldDrainFactor();
                 lastUpdateNanos = System.nanoTime();
                 received = true;
             }
@@ -1006,6 +1085,13 @@ public class FoliosTemperature {
                 inSnow = false;
                 thirstLoaded = false;
                 periodicDamageEnabled = true;
+                burningNow = false;
+                inHotSpring = false;
+                inSwim = false;
+                homeHearth = false;
+                huddleActive = false;
+                suctionVented = false;
+                coldDrainFactor = 1.0;
                 whisperKey = "";
                 whisperColorRgb = 0xD2DCE8;
                 whisperSeq = 0L;
@@ -1016,241 +1102,7 @@ public class FoliosTemperature {
         }
     }
 
-    // ==================== 5. SOFT MOD COMPATIBILITY ====================
-    public static final class TemperatureCompat {
-        private static boolean sereneLoaded, thirstLoaded, createLoaded, curiosLoaded;
-        private static boolean thirstScanDone, curiosScanDone, createSpeedScanDone;
-
-        private static Method getSeasonStateMethod, usesSeasonsMethod, getSubSeasonMethod;
-        private static Method getDayMethod, getSubSeasonDurationMethod, getSeasonCycleTicksMethod, getCycleDurationMethod;
-
-        private static AttachmentType<?> thirstAttachment;
-        private static Method thirstAddExhaustion, thirstGetThirst;
-
-        private static Method curiosGetInvMethod, curiosGetEquippedMethod;
-        private static Method createFanGetSpeedMethod;
-
-        public static boolean isThirstActive() {
-            return thirstLoaded && TemperatureConfig.COMMON.enableThirstCompat.get() && thirstAttachment != null;
-        }
-
-        public static void init() {
-            sereneLoaded = ModList.get().isLoaded("sereneseasons");
-            if (sereneLoaded) {
-                try {
-                    Class<?> helperClass = Class.forName("sereneseasons.api.season.SeasonHelper");
-                    getSeasonStateMethod = helperClass.getMethod("getSeasonState", Level.class);
-                    try { usesSeasonsMethod = helperClass.getMethod("usesSeasons", Level.class); } catch (Throwable ignored) {}
-                    Class<?> stateClass = Class.forName("sereneseasons.api.season.ISeasonState");
-                    getSubSeasonMethod = stateClass.getMethod("getSubSeason");
-                    try { getDayMethod = stateClass.getMethod("getDay"); } catch (Throwable ignored) {}
-                    try { getSubSeasonDurationMethod = stateClass.getMethod("getSubSeasonDuration"); } catch (Throwable ignored) {}
-                    try { getSeasonCycleTicksMethod = stateClass.getMethod("getSeasonCycleTicks"); } catch (Throwable ignored) {}
-                    try { getCycleDurationMethod = stateClass.getMethod("getCycleDuration"); } catch (Throwable ignored) {}
-                    LOGGER.info("Serene Seasons detected! Continuous sub-season + acclimatization link enabled.");
-                } catch (Throwable t) {
-                    sereneLoaded = false;
-                }
-            }
-
-            thirstLoaded = ModList.get().isLoaded("thirst");
-            if (thirstLoaded) LOGGER.info("Thirst Was Taken detected! Safe hydration link enabled.");
-
-            createLoaded = ModList.get().isLoaded("create");
-            if (createLoaded) LOGGER.info("Create detected! Blaze Burner & Encased Fan thermal streams enabled.");
-
-            curiosLoaded = ModList.get().isLoaded("curios");
-            if (curiosLoaded) LOGGER.info("Curios API detected! Hands-free belt lantern warmth enabled.");
-        }
-
-        public static double getSeasonAmbientOffset(Level level, double baseBiomeTemp) {
-            if (!sereneLoaded || !TemperatureConfig.COMMON.enableSereneSeasonsCompat.get()
-                    || getSeasonStateMethod == null || getSubSeasonMethod == null) return 0.0;
-            try {
-                if (usesSeasonsMethod != null) {
-                    Object uses = usesSeasonsMethod.invoke(null, level);
-                    if (uses instanceof Boolean b && !b) return 0.0;
-                } else if (level.dimension() != Level.OVERWORLD) {
-                    return 0.0;
-                }
-                Object state = getSeasonStateMethod.invoke(null, level);
-                if (state == null) return 0.0;
-
-                double angle;
-                if (getSeasonCycleTicksMethod != null && getCycleDurationMethod != null) {
-                    double cycleTicks = ((Number) getSeasonCycleTicksMethod.invoke(state)).doubleValue();
-                    double cycleDur = Math.max(1.0, ((Number) getCycleDurationMethod.invoke(state)).doubleValue());
-                    angle = (((cycleTicks % cycleDur) / cycleDur) - 0.375) * (Math.PI * 2.0);
-                } else {
-                    Object subObj = getSubSeasonMethod.invoke(state);
-                    if (!(subObj instanceof Enum<?> subEnum)) return 0.0;
-                    double subIndex = subEnum.ordinal();
-                    if (getDayMethod != null && getSubSeasonDurationMethod != null) {
-                        double day = ((Number) getDayMethod.invoke(state)).doubleValue();
-                        double subDur = Math.max(1.0, ((Number) getSubSeasonDurationMethod.invoke(state)).doubleValue());
-                        subIndex += Mth.clamp((day % subDur) / subDur, 0.0, 0.99);
-                    }
-                    angle = ((subIndex - 4.5) / 12.0) * (Math.PI * 2.0);
-                }
-                double wave = Math.cos(angle);
-                double latDamp = baseBiomeTemp > 1.3 ? 0.40 : 1.0;
-                return wave * (wave >= 0 ? 7.5 : 11.5) * latDamp * TemperatureConfig.COMMON.seasonStrength.get();
-            } catch (Throwable t) {
-                return 0.0;
-            }
-        }
-
-        private static void ensureThirstScanned() {
-            if (thirstScanDone || !thirstLoaded) return;
-            thirstScanDone = true;
-            AttachmentType<?> fallback = null;
-            for (Map.Entry<ResourceKey<AttachmentType<?>>, AttachmentType<?>> e : NeoForgeRegistries.ATTACHMENT_TYPES.entrySet()) {
-                ResourceLocation loc = e.getKey().location();
-                if (!loc.getNamespace().equals("thirst")) continue;
-                String path = loc.getPath().toLowerCase(Locale.ROOT);
-                if (path.contains("thirst") || path.contains("player")) {
-                    thirstAttachment = e.getValue();
-                    return;
-                }
-                if (fallback == null) fallback = e.getValue();
-            }
-            thirstAttachment = fallback;
-        }
-
-        public static void applyHeatThirstExhaustion(ServerPlayer player, float amount) {
-            if (!thirstLoaded || !TemperatureConfig.COMMON.enableThirstCompat.get() || amount <= 0.0f) return;
-            ensureThirstScanned();
-            if (thirstAttachment == null) return;
-            try {
-                Object d = player.getData(thirstAttachment);
-                if (d == null) return;
-                if (thirstAddExhaustion == null) {
-                    for (Method m : d.getClass().getMethods()) {
-                        if ((m.getName().equals("addExhaustion") || m.getName().equals("increaseExhaustion"))
-                                && m.getParameterCount() == 1
-                                && (m.getParameterTypes()[0] == float.class || m.getParameterTypes()[0] == double.class)) {
-                            thirstAddExhaustion = m;
-                            break;
-                        }
-                    }
-                }
-                if (thirstAddExhaustion != null) {
-                    if (thirstAddExhaustion.getParameterTypes()[0] == double.class) {
-                        thirstAddExhaustion.invoke(d, (double) amount);
-                    } else {
-                        thirstAddExhaustion.invoke(d, amount);
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-
-        public static double pollThirstRatioAndDrinkCheck(ServerPlayer player, TemperatureData.PlayerTempData tempData) {
-            if (!thirstLoaded || !TemperatureConfig.COMMON.enableThirstCompat.get()) return 1.0;
-            ensureThirstScanned();
-            if (thirstAttachment == null) return 1.0;
-            try {
-                Object d = player.getData(thirstAttachment);
-                if (d == null) return 1.0;
-                if (thirstGetThirst == null) {
-                    for (Method m : d.getClass().getMethods()) {
-                        if ((m.getName().equals("getThirst") || m.getName().equals("getThirstLevel")) && m.getParameterCount() == 0) {
-                            thirstGetThirst = m;
-                            break;
-                        }
-                    }
-                }
-                if (thirstGetThirst != null) {
-                    double curr = ((Number) thirstGetThirst.invoke(d)).doubleValue();
-                    boolean canApplyCool = tempData.suppressThirstDrinkTicks == 0
-                            && (tempData.foodBuffTicks == 0 || tempData.foodBuffKind == 2);
-                    if (canApplyCool && tempData.prevThirstVal >= 0 && curr - tempData.prevThirstVal >= 1.0) {
-                        tempData.setFoodBuff(2, -1.1, 600);
-                        tempData.setScenarioMoment("Cool Drink", 70);
-                        if (tempData.bodyTemp > 38.0) tempData.setComfort(2, 400);
-                        TemperatureEffects.whisper(player, tempData, "cold_drink", 0x6AD4F5, 1200, false);
-                    }
-                    tempData.prevThirstVal = curr;
-                    return Mth.clamp(curr / 20.0, 0.0, 1.0);
-                }
-            } catch (Throwable ignored) {}
-            return 1.0;
-        }
-
-        /** Safely reads hands-free belt lantern warmth from Curios (e.g. Traveler's Lantern). */
-        public static double getCuriosWarmthBonus(ServerPlayer player) {
-            if (!curiosLoaded || !TemperatureConfig.COMMON.enableCuriosCompat.get()) return 0.0;
-            try {
-                if (!curiosScanDone) {
-                    curiosScanDone = true;
-                    Class<?> api = Class.forName("top.theillusivec4.curios.api.CuriosApi");
-                    curiosGetInvMethod = api.getMethod("getCuriosInventory", LivingEntity.class);
-                }
-                if (curiosGetInvMethod == null) return 0.0;
-                Object optObj = curiosGetInvMethod.invoke(null, player);
-                if (!(optObj instanceof Optional<?> opt) || opt.isEmpty()) return 0.0;
-                Object handler = opt.get();
-                if (curiosGetEquippedMethod == null) {
-                    curiosGetEquippedMethod = handler.getClass().getMethod("getEquippedCurios");
-                }
-                Object invObj = curiosGetEquippedMethod.invoke(handler);
-                if (!(invObj instanceof IItemHandler inv)) return 0.0;
-
-                double bonus = 0.0;
-                for (int i = 0; i < inv.getSlots(); i++) {
-                    ItemStack stack = inv.getStackInSlot(i);
-                    if (stack.isEmpty()) continue;
-                    String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().toLowerCase(Locale.ROOT);
-                    if (id.contains("lantern") || id.contains("torch") || id.contains("hand_warmer")) {
-                        bonus = Math.max(bonus, id.contains("soul") ? 1.4 : 1.8);
-                    }
-                }
-                return bonus;
-            } catch (Throwable ignored) {
-                return 0.0;
-            }
-        }
-
-        public static boolean isCreateEnabled() {
-            return createLoaded && TemperatureConfig.COMMON.enableCreateCompat.get();
-        }
-
-        /** Returns true if a Create Encased Fan block entity is currently spinning (safe fallback = true). */
-        public static boolean isCreateFanSpinning(ServerLevel level, BlockPos fanPos) {
-            try {
-                BlockEntity be = level.getBlockEntity(fanPos);
-                if (be == null) return false;
-                if (!createSpeedScanDone) {
-                    createSpeedScanDone = true;
-                    for (Method m : be.getClass().getMethods()) {
-                        if (m.getName().equals("getSpeed") && m.getParameterCount() == 0) {
-                            createFanGetSpeedMethod = m;
-                            break;
-                        }
-                    }
-                }
-                if (createFanGetSpeedMethod != null && createFanGetSpeedMethod.getDeclaringClass().isInstance(be)) {
-                    float speed = ((Number) createFanGetSpeedMethod.invoke(be)).floatValue();
-                    return Math.abs(speed) > 1.0f;
-                }
-                return true;
-            } catch (Throwable ignored) {
-                return false;
-            }
-        }
-
-        /** Detects Brewin' And Chewin' Tipsy effect without hard-depending on the mod. */
-        public static boolean hasTipsyEffect(ServerPlayer player) {
-            for (MobEffectInstance inst : player.getActiveEffects()) {
-                ResourceLocation key = BuiltInRegistries.MOB_EFFECT.getKey(inst.getEffect().value());
-                if (key != null && key.getPath().toLowerCase(Locale.ROOT).contains("tipsy")) {
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-
-    // ==================== 6. THERMAL PHYSICS & WORLDGEN ENGINE ====================
+    // ==================== 5. THERMAL PHYSICS & WORLDGEN ENGINE ====================
     public static final class TemperatureCalculator {
         public static final TagKey<Block> HEAT_SOURCES = BlockTags.create(ResourceLocation.fromNamespaceAndPath(MODID, "heat_sources"));
         public static final TagKey<Block> MILD_HEAT_SOURCES = BlockTags.create(ResourceLocation.fromNamespaceAndPath(MODID, "mild_heat_sources"));
@@ -1270,6 +1122,74 @@ public class FoliosTemperature {
         private static final TagKey<Block> C_GLASS_PANES = BlockTags.create(ResourceLocation.fromNamespaceAndPath("c", "glass_panes"));
         private static final TagKey<Block> C_ORES = BlockTags.create(ResourceLocation.fromNamespaceAndPath("c", "ores"));
 
+        // Zero-GC block thermal classification cache (cleared never needed — Block singletons are immutable).
+        private static final IdentityHashMap<Block, Byte> BLOCK_KIND_CACHE = new IdentityHashMap<>();
+        private static final byte BK_INERT = 0;
+        private static final byte BK_LAVA = 1;
+        private static final byte BK_CAMPFIRE = 2;
+        private static final byte BK_FIRE = 3;
+        private static final byte BK_MAGMA = 4;
+        private static final byte BK_BURNT_HOT = 5;
+        private static final byte BK_BLAZE_BURNER = 6;
+        private static final byte BK_HEATING_CASK = 7;
+        private static final byte BK_ICE_CRATE = 8;
+        private static final byte BK_COOKING_POT = 9;
+        private static final byte BK_STOVE = 10;
+        private static final byte BK_FURNACE = 11;
+        private static final byte BK_BREWING = 12;
+        private static final byte BK_CANDLE = 13;
+        private static final byte BK_MILD_TORCH = 14;
+        private static final byte BK_COLD_BLOCK = 15;
+        private static final byte BK_COZY_DECOR = 16; // bookshelf, wool, carpet, bison_fur
+        private static final byte BK_HEAT_TAG = 17;
+        private static final byte BK_MILD_TAG = 18;
+        private static final byte BK_COLD_TAG = 19;
+        private static final byte BK_BED = 20;
+
+        private static byte classifyBlock(Block b, BlockState state) {
+            Byte cached = BLOCK_KIND_CACHE.get(b);
+            if (cached != null) return cached;
+            byte kind = computeBlockKind(b, state);
+            BLOCK_KIND_CACHE.put(b, kind);
+            return kind;
+        }
+
+        private static byte computeBlockKind(Block b, BlockState state) {
+            if (b == Blocks.LAVA || b == Blocks.LAVA_CAULDRON) return BK_LAVA;
+            if (b instanceof CampfireBlock) return BK_CAMPFIRE;
+            if (b == Blocks.FIRE || b == Blocks.SOUL_FIRE) return BK_FIRE;
+            if (b == Blocks.MAGMA_BLOCK) return BK_MAGMA;
+            if (b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER) return BK_FURNACE;
+            if (b == Blocks.BREWING_STAND) return BK_BREWING;
+            if (state.is(BlockTags.CANDLES)) return BK_CANDLE;
+            if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN
+                    || b == Blocks.SOUL_LANTERN || b == Blocks.JACK_O_LANTERN) return BK_MILD_TORCH;
+            if (b == Blocks.ICE || b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE
+                    || b == Blocks.POWDER_SNOW || b == Blocks.SNOW_BLOCK) return BK_COLD_BLOCK;
+            if (state.is(BlockTags.BEDS)) return BK_BED;
+            if (b == Blocks.BOOKSHELF || state.is(BlockTags.WOOL) || state.is(BlockTags.WOOL_CARPETS)) return BK_COZY_DECOR;
+
+            ResourceLocation key = BuiltInRegistries.BLOCK.getKey(b);
+            String ns = key.getNamespace();
+            String path = key.getPath();
+
+            // Burnt mod: ONLY active glowing/smouldering blocks — NOT cooled ash/charcoal!
+            if (ns.equals("burnt") && (path.contains("smolder") || path.contains("smoulder")
+                    || path.contains("ember") || path.contains("blaze") || path.contains("fire_barrel"))) {
+                return BK_BURNT_HOT;
+            }
+            if (path.contains("blaze_burner")) return BK_BLAZE_BURNER;
+            if (path.contains("heating_cask")) return BK_HEATING_CASK;
+            if (path.contains("ice_crate")) return BK_ICE_CRATE;
+            if (path.contains("cooking_pot")) return BK_COOKING_POT;
+            if (path.contains("stove")) return BK_STOVE;
+            if (path.contains("bison_fur")) return BK_COZY_DECOR;
+            if (state.is(HEAT_SOURCES)) return BK_HEAT_TAG;
+            if (state.is(MILD_HEAT_SOURCES)) return BK_MILD_TAG;
+            if (state.is(COLD_SOURCES)) return BK_COLD_TAG;
+            return BK_INERT;
+        }
+
         private static final int[][] WALL_DIRS = {
                 {1, 0, 6}, {-1, 0, 6}, {0, 1, 6}, {0, -1, 6},
                 {1, 1, 4}, {1, -1, 4}, {-1, 1, 4}, {-1, -1, 4}
@@ -1282,14 +1202,20 @@ public class FoliosTemperature {
 
             if (data.graceTicks < 0) data.graceTicks = TemperatureConfig.COMMON.gracePeriodSeconds.get() * 20;
 
-            boolean inBoat = isRidingDryVessel(player);
-            boolean inWater = !inBoat && (player.isInWaterOrBubble() || player.isEyeInFluid(FluidTags.WATER));
+            boolean inVessel = isRidingDryVessel(player);
+            boolean inWater = !inVessel && (player.isInWaterOrBubble() || player.isEyeInFluid(FluidTags.WATER));
+
+            // Clear trapped room warmth/stuffiness on same-dimension teleports (>24 blocks jump)
+            if (data.lastScanPos != null && pos.distSqr(data.lastScanPos) > 576.0) {
+                data.clearSpatialRuntime();
+            }
 
             boolean needsScan = data.lastScanPos == null
                     || pos.distSqr(data.lastScanPos) > 100.0
                     || (player.tickCount + player.getId()) % 10 == 0;
             if (needsScan) {
                 data.lastScanPos = pos.immutable();
+                data.cachedInSableShip = TemperatureCompat.isInsideSableSubLevel(level, pos);
                 updateShelterAndShade(level, pos, inWater, data);
                 updateNearbyBlocks(level, pos, data);
                 if (TemperatureCompat.isCreateEnabled()) {
@@ -1298,20 +1224,28 @@ public class FoliosTemperature {
                     data.cachedFanKind = 0;
                     data.cachedFanHeat = 0.0;
                     data.cachedFanWind = 0.0;
+                    data.cachedFanSuctionVent = false;
                 }
                 data.cachedNearbyPlayers = level.getEntitiesOfClass(ServerPlayer.class, new AABB(pos).inflate(6.0),
                         p -> p != player && !p.isSpectator()).size();
+
+                // Check if standing on cozy Bison Fur block/carpet
+                BlockState floor = level.getBlockState(pos.below());
+                BlockState feet = level.getBlockState(pos);
+                String floorId = BuiltInRegistries.BLOCK.getKey(floor.getBlock()).getPath();
+                String feetId = BuiltInRegistries.BLOCK.getKey(feet.getBlock()).getPath();
+                data.cachedOnBisonFur = floorId.contains("bison_fur") || feetId.contains("bison_fur");
             }
 
-            // Per-tick armor evaluation (instant feedback when swapping leather/netherite!)
-            updateArmorInsulation(player, data);
+            // Per-tick armor + enchantment evaluation (instant feedback when swapping gear!)
+            updateArmorAndEnchantments(player, level, data);
 
             double dt = 0.05;
             boolean gimmicks = TemperatureConfig.COMMON.enableFunGimmicks.get();
             boolean crouching = player.isShiftKeyDown();
             boolean onGround = player.onGround();
 
-            // 1. Shake off water gimmick (ignore ladders/building sneaks on ledges)
+            // 1. Shake off water gimmick
             if (gimmicks && !inWater && !player.onClimbable() && !level.isRainingAt(pos.above()) && data.wetness > 0.24) {
                 boolean hopped = !onGround && data.wasOnGround && player.getDeltaMovement().y > 0.22;
                 boolean crouchTap = crouching && !data.wasCrouching && onGround;
@@ -1336,7 +1270,7 @@ public class FoliosTemperature {
             data.wasOnGround = onGround;
             data.wasCrouching = crouching;
 
-            // 2. Biome & Worldgen Classification (Vanilla + Terralith + BOP + Nether + End)
+            // 2. Biome & Worldgen Classification
             Holder<Biome> biomeHolder = level.getBiome(pos);
             Biome biome = biomeHolder.value();
             float rawBiomeTemp = biome.getBaseTemperature();
@@ -1347,15 +1281,20 @@ public class FoliosTemperature {
             boolean isNether = level.dimension() == Level.NETHER;
             boolean isEnd = level.dimension() == Level.END;
 
+            // Open carts & open ship decks GET WET in rain/snow unless sheltered under a roof!
             boolean globalRaining = !isNether && !isEnd && level.isRaining();
             boolean isStorm = globalRaining && level.isThundering();
             Biome.Precipitation prec = (!isNether && !isEnd) ? biome.getPrecipitationAt(pos) : Biome.Precipitation.NONE;
             boolean localRaining = globalRaining && prec == Biome.Precipitation.RAIN;
             boolean localSnowing = globalRaining && prec == Biome.Precipitation.SNOW;
-            boolean inRain = !inBoat && localRaining && level.isRainingAt(pos.above()) && !data.cachedHasRoof;
-            boolean inSnow = !inBoat && localSnowing && data.shelterKind == ShelterKind.OPEN;
+            boolean inRain = localRaining && level.isRainingAt(pos.above()) && !data.cachedHasRoof;
+            boolean inSnow = localSnowing && data.shelterKind == ShelterKind.OPEN;
             data.cachedInRain = inRain;
             data.cachedInSnow = inSnow;
+
+            if (localRaining && data.shelterKind == ShelterKind.OPEN) {
+                data.postRainCoolTicks = 2400; // 2 min cool damp earth after rain stops
+            }
 
             boolean isDesert = false, isColdDesert = false, isBadlands = false, isSnowyBadlands = false;
             boolean isSavanna = false, isJungle = false, isSwamp = false, isVolcanic = false, isHotSprings = false;
@@ -1463,6 +1402,13 @@ public class FoliosTemperature {
             }
             data.dbgBiome = ambientC;
 
+            // Detect Hot Springs / Bathhouse water!
+            boolean heatedBath = inWater && (isHotSprings || data.cachedMagmaProx > 0.30
+                    || (data.cachedCampfireProx > 0.35 && data.shelterKind != ShelterKind.OPEN)
+                    || data.cachedLavaProx > 0.35);
+            data.cachedInHotSpring = heatedBath;
+            data.cachedInSwim = inWater;
+
             // 3. Serene Seasons continuous sub-season offset
             double seasonOffset = (!isNether && !isEnd) ? TemperatureCompat.getSeasonAmbientOffset(level, rawBiomeTemp) : 0.0;
             data.dbgSeason = seasonOffset;
@@ -1475,7 +1421,7 @@ public class FoliosTemperature {
                 data.lastSeasonBucket = sBucket;
             }
 
-            // 4. Solar radiation, sunroom glass & hat shade
+            // 4. Solar radiation, sunroom glass, post-rain cooling & hat shade
             long dayTick = Math.floorMod(level.getDayTime(), 24000L);
             double timeOffset = 0.0, sunWave = 0.0;
             double dryness = (isJungle || isSwamp || isLushCave) ? 0.12 : (1.0 - downfall);
@@ -1488,7 +1434,7 @@ public class FoliosTemperature {
                     double maxSun = 3.5 + dryness * 4.5;
                     if (globalRaining) maxSun *= 0.2;
                     if (data.cachedHasShade) maxSun *= 0.28;
-                    if (hasLeatherCap) maxSun -= 2.1; // leather/straw cap shades sun cleanly
+                    if (hasLeatherCap) maxSun -= 2.1;
                     else if (hasHelmet) maxSun -= 1.0;
                     timeOffset = sunWave * Math.max(0.0, maxSun);
                     if (data.cachedGlassRoof > 0.25 && !globalRaining) {
@@ -1503,10 +1449,13 @@ public class FoliosTemperature {
                 } else {
                     timeOffset = sunWave * (4.5 + dryness * 6.5);
                 }
+                if (!globalRaining && data.postRainCoolTicks > 0 && data.shelterKind == ShelterKind.OPEN) {
+                    timeOffset -= 1.2 * Mth.clamp(data.postRainCoolTicks / 2400.0, 0.0, 1.0);
+                }
             }
             data.dbgTime = timeOffset;
 
-            // 5. Altitude & caves (skip neutral rock blend in Terralith special caves & deep dark)
+            // 5. Altitude & caves
             double altOffset = 0.0;
             int y = pos.getY();
             if (!isNether && !isEnd) {
@@ -1520,7 +1469,7 @@ public class FoliosTemperature {
             }
             data.dbgAltitude = altOffset;
 
-            // 6. Realistic Wind Estimate (ships, open ocean, altitude, Create fan)
+            // 6. Realistic Wind Estimate (ships, airships, open ocean, altitude, Create fan)
             double windFactor;
             if (isEnd) {
                 windFactor = (data.shelterKind == ShelterKind.INDOORS ? 0.05 : (isEndSmall ? 0.95 : 0.45));
@@ -1531,10 +1480,14 @@ public class FoliosTemperature {
                 if (y > 95) windFactor += Mth.clamp((y - 95) / 80.0, 0.0, 0.55);
                 if ((localRaining || localSnowing) && data.shelterKind == ShelterKind.OPEN) windFactor += isStorm ? 0.55 : 0.25;
                 if (isOceanOrRiver || isBeach) windFactor += 0.22;
-                if (inBoat && player.getVehicle() != null && player.getVehicle().getDeltaMovement().horizontalDistanceSqr() > 0.01) {
-                    windFactor += 0.40; // open-deck sailing breeze
+                if (inVessel && player.getVehicle() != null && player.getVehicle().getDeltaMovement().horizontalDistanceSqr() > 0.01) {
+                    windFactor += 0.40;
                 }
                 if (player.isFallFlying()) windFactor += 1.0;
+                // Sable/Aeronautics open-deck airship breeze vs enclosed cabin
+                if (data.cachedInSableShip && data.shelterKind != ShelterKind.INDOORS) {
+                    windFactor += 0.35;
+                }
             }
             windFactor = Math.max(0.0, windFactor - data.armorWindBlock * (1.0 - data.cachedShelter));
             windFactor += data.cachedFanWind;
@@ -1545,22 +1498,23 @@ public class FoliosTemperature {
             }
             data.wasRaining = localRaining;
 
-            // 7. Water Entry, Fire Flash-Evaporation & Nether Bone-Dry Drying
+            // 7. Water Entry, Hot Springs, Fire Flash-Evaporation & Nether Drying
             double outdoorAmbient = ambientC + seasonOffset + timeOffset + altOffset;
             boolean currentlyOnFire = player.isOnFire();
+            data.cachedBurningNow = currentlyOnFire || player.isInLava() || data.cachedLavaProx > 0.60;
 
-            // Thermal Shock detection on sudden huge ambient jump (respects grace period)
+            // Thermal Shock restricted to genuine harsh jumps (dimension/biome extreme or icy plunge)
             if (TemperatureConfig.COMMON.enableThermalShock.get() && data.graceTicks == 0 && data.loginTicks > 120) {
                 double jump = outdoorAmbient - data.recentAmbientAvg;
-                if (Math.abs(jump) >= 18.0 && data.shelterKind != ShelterKind.INDOORS && data.shockTicks < 100) {
-                    data.shockTicks = 700; // 35s
+                if (Math.abs(jump) >= 22.0 && data.shelterKind == ShelterKind.OPEN && data.shockTicks < 100) {
+                    data.shockTicks = 600;
                     data.shockSign = jump < 0 ? -1 : 1;
-                    TemperatureEffects.whisper(player, data,
-                            jump < 0 ? "thermal_shock_cold" : "thermal_shock_hot",
+                    String shockKey = jump < 0 ? "thermal_shock_cold"
+                            : (data.acclimation < -0.25 ? "thermal_shock_hot_adapted" : "thermal_shock_hot");
+                    TemperatureEffects.whisper(player, data, shockKey,
                             jump < 0 ? 0x74C8FF : 0xFF8C42, 1800, false);
                 }
             }
-            // Slow rolling baseline (~1.5 minute half-life)
             if (data.loginTicks <= 40) {
                 data.recentAmbientAvg = outdoorAmbient;
             } else {
@@ -1579,6 +1533,8 @@ public class FoliosTemperature {
                             level.playSound(null, pos, SoundEvents.FIRE_EXTINGUISH, SoundSource.PLAYERS, 0.30f, 1.1f);
                         }
                         TemperatureEffects.whisper(player, data, "extinguished_steam", 0xD8ECF8, 900, false);
+                    } else if (heatedBath) {
+                        TemperatureEffects.whisper(player, data, "hot_spring_bath", 0xF5CFA0, 1800, false);
                     } else if (gimmicks && data.bodyTemp >= 38.6) {
                         data.bodyTemp = Math.max(37.4, data.bodyTemp - 0.45);
                         data.setComfort(2, 480);
@@ -1606,13 +1562,21 @@ public class FoliosTemperature {
                         TemperatureEffects.whisper(player, data, "cold_swim", 0x78B8F0, 1800, false);
                     }
                 }
+                if (heatedBath && TemperatureConfig.COMMON.enableParticles.get() && player.tickCount % 18 == 0) {
+                    level.sendParticles(ParticleTypes.CLOUD, player.getX(), player.getY() + 0.85, player.getZ(), 1, 0.35, 0.15, 0.35, 0.015);
+                }
                 data.wasInWater = true;
+                data.wasInHotSpring = heatedBath;
                 data.postSwimTicks = 0;
                 data.wetness = Math.min(1.0, data.wetness + 0.55 * dt);
             } else {
                 if (data.wasInWater) {
                     data.wasInWater = false;
-                    if (data.wetness > 0.22) {
+                    if (data.wasInHotSpring && gimmicks) {
+                        data.setComfort(1, 500);
+                        data.setScenarioMoment("Steamed & Relaxed", 90);
+                        TemperatureEffects.whisper(player, data, "steamed_relaxed", 0xF5D4A0, 1600, false);
+                    } else if (data.wetness > 0.22) {
                         data.postSwimTicks = 300;
                         if (gimmicks && data.lastWindFactor > 0.30 && data.cachedCampfireProx < 0.2) {
                             if (outdoorAmbient < 14.0) TemperatureEffects.whisper(player, data, "post_swim_chill", 0x7AC8F2, 1200, false);
@@ -1620,9 +1584,9 @@ public class FoliosTemperature {
                             else TemperatureEffects.whisperVariant(player, data, "post_swim_wind", "post_swim_wind_2", 0x7AC8F2, 1200);
                         }
                     }
+                    data.wasInHotSpring = false;
                 }
                 if (currentlyOnFire || player.isInLava()) {
-                    // Flash evaporate wetness when burning!
                     if (data.wetness > 0.15 && TemperatureConfig.COMMON.enableParticles.get()) {
                         level.sendParticles(ParticleTypes.CLOUD, player.getX(), player.getY() + 1.0, player.getZ(), 4, 0.25, 0.25, 0.25, 0.03);
                     }
@@ -1640,7 +1604,9 @@ public class FoliosTemperature {
                     double sunDry = (!data.cachedHasShade && !globalRaining && sunWave > 0.2 && !data.cachedHasRoof) ? 0.018 : 0.0;
                     double totalHeatDry = data.cachedCampfireHeat + data.cachedLavaHeat + data.cachedFireHeat + data.cachedMildHeat;
                     double netherEvap = isNether ? 0.22 : (isDesert && sunWave > 0.3 ? 0.04 : 0.0);
-                    double drySpeed = 0.018 + sunDry + netherEvap + totalHeatDry * 0.022 + data.cachedShelter * 0.010 + data.lastWindFactor * 0.012;
+                    double homeHearthDry = data.cachedHomeHearth ? 0.020 : 0.0;
+                    double drySpeed = 0.018 + sunDry + netherEvap + homeHearthDry
+                            + totalHeatDry * 0.022 + data.cachedShelter * 0.010 + data.lastWindFactor * 0.012;
                     if (isNether && data.wetness > 0.25) {
                         TemperatureEffects.whisper(player, data, "nether_steam_dry", 0xE8D8C8, 1200, false);
                         if (TemperatureConfig.COMMON.enableParticles.get() && player.tickCount % 12 == 0) {
@@ -1654,11 +1620,11 @@ public class FoliosTemperature {
                 }
             }
 
-            // 8. Trapped Room Air, Venting Reward & Doorway Leakage
+            // 8. Trapped Room Air, Chimney Flue, Suction Fan Venting & Doorway Leakage
             boolean enclosed = (data.shelterKind == ShelterKind.INDOORS || data.shelterKind == ShelterKind.CAVE);
             boolean hasDomesticHeat = data.cachedCampfireProx > 0.15 || data.cachedSoulCampfireProx > 0.15
                     || data.cachedStoveProx > 0.15 || data.cachedFurnace || data.cachedSmoker
-                    || data.cachedBlastFurnace || data.cachedBlazeBurner;
+                    || data.cachedBlastFurnace || data.cachedBlazeBurner || data.cachedHeatingCask;
             double shelter = Mth.clamp(data.cachedShelter * TemperatureConfig.COMMON.shelterStrength.get(), 0.0, 0.88);
             double shelteredBase = isNether
                     ? Mth.lerp(shelter * 0.58, outdoorAmbient, 30.0)
@@ -1677,24 +1643,30 @@ public class FoliosTemperature {
                 }
             } else {
                 double seal = 1.0 - Mth.clamp(data.cachedOpeningLeak, 0.0, 1.0);
-                double trapFactor = Mth.clamp(1.0 - data.cachedVentilation, 0.0, 1.0);
+                double effectiveVent = Mth.clamp(data.cachedVentilation
+                        + (data.cachedChimneyFlue ? 0.55 : 0.0)
+                        + (data.cachedFanSuctionVent ? 0.65 : 0.0), 0.0, 1.0);
+                double trapFactor = Mth.clamp(1.0 - effectiveVent, 0.0, 1.0);
 
                 if (hasDomesticHeat) {
                     double soulDamp = (data.cachedSoulCampfireProx > 0.15 && data.cachedCampfireProx < 0.15) ? 0.55 : 1.0;
-                    double targetBuildup = Mth.clamp((0.24 + trapFactor * 0.76) * soulDamp, 0.0, 1.0);
+                    double targetBuildup = (data.cachedChimneyFlue || data.cachedFanSuctionVent)
+                            ? 0.18 * soulDamp
+                            : Mth.clamp((0.24 + trapFactor * 0.76) * soulDamp, 0.0, 1.0);
                     data.indoorHeatBuildup += (targetBuildup - data.indoorHeatBuildup) * (0.045 * dt);
                     double targetRoom = 6.2 * (0.42 + seal * 0.58) * soulDamp;
                     data.roomTempOffset += (targetRoom - data.roomTempOffset) * ((0.035 + (1.0 - seal) * 0.04) * dt);
 
-                    // Fresh Air reward when player vents a stuffy room!
-                    if (data.wasStuffy && data.cachedVentilation >= 0.62) {
+                    if (data.wasStuffy && effectiveVent >= 0.62) {
                         data.wasStuffy = false;
                         data.indoorHeatBuildup *= 0.45;
-                        data.freshAirTicks = 160; // 8s crisp refresh
+                        data.freshAirTicks = 160;
                         if (TemperatureConfig.COMMON.enableComfortRewards.get()) {
                             player.addEffect(new MobEffectInstance(MobEffects.DIG_SPEED, 120, 0, true, false, true));
                         }
-                        TemperatureEffects.whisper(player, data, "fresh_air_vented", 0x9BE8E0, 1600, false);
+                        TemperatureEffects.whisper(player, data,
+                                data.cachedFanSuctionVent ? "create_fan_suction_vent" : "fresh_air_vented",
+                                0x9BE8E0, 1600, false);
                     }
                     if (data.indoorHeatBuildup > 0.72) data.wasStuffy = true;
 
@@ -1703,11 +1675,13 @@ public class FoliosTemperature {
                         if (TemperatureConfig.COMMON.enableParticles.get() && player.tickCount % 38 == 0) {
                             level.sendParticles(ParticleTypes.CAMPFIRE_COSY_SMOKE, player.getX(), player.getEyeY() + 0.9, player.getZ(), 1, 0.5, 0.1, 0.5, 0.006);
                         }
-                    } else if (data.cachedVentilation > 0.72) {
+                    } else if (data.cachedChimneyFlue) {
+                        TemperatureEffects.whisper(player, data, "chimney_vented", 0xE6D8C0, 3600, false);
+                    } else if (effectiveVent > 0.72) {
                         TemperatureEffects.whisper(player, data, "vented_hearth", 0xD8E2D0, 3200, false);
                     }
                 } else {
-                    data.indoorHeatBuildup = Math.max(0.0, data.indoorHeatBuildup - (0.06 + data.cachedVentilation * 0.12) * dt);
+                    data.indoorHeatBuildup = Math.max(0.0, data.indoorHeatBuildup - (0.06 + effectiveVent * 0.12) * dt);
                     if (data.indoorHeatBuildup < 0.45) data.wasStuffy = false;
                     if (outdoorAmbient < 8.0) {
                         double coldGoal = Mth.clamp((outdoorAmbient - 15.0) * 0.38, -7.5, -1.0);
@@ -1747,7 +1721,7 @@ public class FoliosTemperature {
             data.dbgLeakPull = leakPull;
             double shelteredAmbient = shelteredBase + data.roomTempOffset + leakPull;
 
-            // 9. Realistic Acclimatization Drift (NEVER lies about the air — shifts tolerance!)
+            // 9. Realistic Acclimatization Drift
             if (TemperatureConfig.COMMON.enableAcclimatization.get()) {
                 double speedMult = TemperatureConfig.COMMON.acclimationSpeedMultiplier.get();
                 boolean realExposure = !enclosed || isNether || isEnd || (data.roomTempOffset < -2.0 || data.roomTempOffset > 3.0);
@@ -1759,7 +1733,6 @@ public class FoliosTemperature {
                         double str = Mth.clamp((outdoorAmbient - 27.5) / 14.0, 0.35, 1.5);
                         data.acclimation = Math.min(1.0, data.acclimation + 0.000012 * str * speedMult);
                     } else {
-                        // Temperate weather slowly drifts back toward neutral
                         data.acclimation += (0.0 - data.acclimation) * (0.0000025 * speedMult);
                     }
                 } else {
@@ -1770,11 +1743,13 @@ public class FoliosTemperature {
                 data.acclimation = 0.0;
             }
 
-            // 10. Wetness + Evaporative Wind Chill
+            // 10. Wetness + Evaporative Wind Chill (Hot Springs override cold water chill!)
             double wetnessEffect = 0.0;
             if (data.wetness > 0.01) {
                 double wetScale = data.wetness * TemperatureConfig.COMMON.wetnessStrength.get();
-                if (inWater) {
+                if (heatedBath) {
+                    wetnessEffect = +7.5; // warm thermal spring / bathhouse!
+                } else if (inWater) {
                     wetnessEffect = (isOceanOrRiver && ambientC < 5.0 ? -15.0 : -11.0) * wetScale;
                 } else {
                     double windBoost = 0.55 + data.lastWindFactor * 0.72;
@@ -1790,12 +1765,15 @@ public class FoliosTemperature {
             }
             data.dbgWetnessEffect = wetnessEffect;
 
-            // 11. Hearth / Campfire Comfort
+            // 11. Hearth, Home Hearth & Multiplayer Huddle
             boolean hasRealCampfire = data.cachedCampfireProx > 0.18 || data.cachedSoulCampfireProx > 0.18;
             boolean hasDomesticWarmth = hasRealCampfire || data.cachedStoveProx > 0.18
-                    || data.cachedFurnace || data.cachedSmoker || data.cachedBlazeBurner;
+                    || data.cachedFurnace || data.cachedSmoker || data.cachedBlazeBurner || data.cachedHeatingCask;
             boolean rainyHearth = data.shelterKind == ShelterKind.INDOORS && hasDomesticWarmth && localRaining && !inWater;
             boolean snowyHearth = data.shelterKind == ShelterKind.INDOORS && hasDomesticWarmth && localSnowing && !inWater;
+            boolean huddle = hasRealCampfire && data.cachedNearbyPlayers > 0 && !inWater;
+            data.cachedHuddleActive = huddle;
+
             boolean stillOrCrouch = crouching || player.getDeltaMovement().horizontalDistanceSqr() < 0.002;
             boolean warmingHandsNow = gimmicks && (data.cachedCampfireProx > 0.42 || data.cachedSoulCampfireProx > 0.42 || data.cachedStoveProx > 0.42)
                     && !inWater && stillOrCrouch;
@@ -1814,14 +1792,17 @@ public class FoliosTemperature {
                         level.playSound(null, pos, SoundEvents.CAMPFIRE_CRACKLE, SoundSource.BLOCKS, 0.30f, 1.0f);
                     }
                 }
-                if (data.cachedNearbyPlayers > 0 && hasRealCampfire) {
+                if (huddle) {
                     TemperatureEffects.whisper(player, data, "shared_campfire", 0xF5BE74, 3000, false);
                 }
             } else {
                 data.warmingHandsTicks = 0;
             }
 
-            if (rainyHearth && TemperatureConfig.COMMON.enableComfortRewards.get()) {
+            if (data.cachedHomeHearth && TemperatureConfig.COMMON.enableComfortRewards.get()) {
+                if (data.comfortType == 0 || data.comfortTicks < 100) data.setComfort(3, 420);
+                TemperatureEffects.whisper(player, data, "home_hearth", 0xF5C87A, 3200, false);
+            } else if (rainyHearth && TemperatureConfig.COMMON.enableComfortRewards.get()) {
                 if (data.comfortType == 0 || data.comfortTicks < 100) data.setComfort(3, 380);
                 TemperatureEffects.whisper(player, data, "rainy_hearth", 0xF0BE6E, 2600, false);
             } else if (snowyHearth && TemperatureConfig.COMMON.enableComfortRewards.get()) {
@@ -1845,7 +1826,7 @@ public class FoliosTemperature {
                     isEndHighlands, isEndChorus, localRaining, localSnowing, isStorm, inWater, sunWave, dayTick,
                     outdoorAmbient, y, stillOrCrouch, hasRealCampfire);
 
-            // 13. Activity, Held Items, Curios Belt Lantern & Block/Fan Sums
+            // 13. Activity, Held Items, Tiered Curios Belt Lantern & Block/Fan Sums
             double activityOffset = (player.isSprinting() ? 2.5 : 0.0) + (player.swinging ? 1.2 : 0.0);
             if (player.isSprinting() && outdoorAmbient < 8.0 && data.bodyTemp < 36.2) {
                 TemperatureEffects.whisper(player, data, "exercise_warmth", 0xE6C68C, 2600, false);
@@ -1857,12 +1838,14 @@ public class FoliosTemperature {
                 activityOffset += (shelteredAmbient < 25.0 ? -4.2 : -3.0);
                 TemperatureEffects.whisper(player, data, "elytra_wind", 0xA8D4F5, 2200, false);
             }
-            if (stillOrCrouch && (data.cachedHasShade || inBoat) && shelteredAmbient > 26.0) {
+            if (stillOrCrouch && (data.cachedHasShade || inVessel) && shelteredAmbient > 26.0) {
                 activityOffset -= 1.4;
                 TemperatureEffects.whisper(player, data, "rest_in_shade", 0x9CD4BE, 2600, false);
             }
 
-            double curiosWarmth = TemperatureCompat.getCuriosWarmthBonus(player);
+            // Muted belt lantern in scorching deserts/Nether/underwater so it doesn't cook you!
+            double curiosWarmth = (inWater || isNether || outdoorAmbient > 29.0)
+                    ? 0.0 : TemperatureCompat.getCuriosWarmthBonus(player);
             double heldNet = Mth.clamp(
                     getHeldWarmth(player.getMainHandItem())
                             + getHeldWarmth(player.getOffhandItem()) * 0.7
@@ -1882,19 +1865,23 @@ public class FoliosTemperature {
             double strongHeat = Math.min(26.0, data.cachedLavaHeat + data.cachedFireHeat + data.cachedCampfireHeat + data.cachedMagmaHeat);
             double mildHeat = Math.min(4.8, data.cachedMildHeat);
             double blockNet = (strongHeat + mildHeat - Math.min(9.5, data.cachedColdHeat)) * TemperatureConfig.COMMON.blockHeatStrength.get();
-            if (warmingHandsNow) blockNet += 2.2 + (data.cachedNearbyPlayers > 0 ? 1.0 : 0.0);
+            if (warmingHandsNow) blockNet += 2.2 + (huddle ? 1.0 : 0.0);
+            else if (huddle && outdoorAmbient < 12.0) blockNet += 0.5;
+            if (data.cachedOnBisonFur && data.shelterKind == ShelterKind.INDOORS && shelteredAmbient < 18.0) {
+                blockNet += 1.2;
+            }
             data.dbgBlockNet = blockNet;
 
             double fanEffect = data.cachedFanHeat;
             data.dbgFanEffect = fanEffect;
 
-            // Armor material insulation / midday metal sun heat / Netherite Nether ward
+            // Armor material insulation + Alex's Mobs gear + Enchantment synergies
             double armorEffect = 0.0;
+            double enchantEffect = 0.0;
             data.armorStatus = 0;
             if (TemperatureConfig.COMMON.enableArmorInsulation.get()) {
                 double baseAir = shelteredAmbient + wetnessEffect + blockNet + fanEffect;
                 if (baseAir < 18.0 && data.armorColdBonus > 0.05) {
-                    // Cold protection cannot exceed warming you back to comfortable ~18°C
                     double applied = Math.min(data.armorColdBonus, 18.0 - baseAir);
                     armorEffect += applied;
                     if (applied >= 1.0) data.armorStatus = 1;
@@ -1913,12 +1900,28 @@ public class FoliosTemperature {
                     armorEffect -= data.armorNetherShield;
                     data.armorStatus = 3;
                 }
+                if (Math.abs(data.alexGearShift) > 0.1) {
+                    double shift = computeAlexGearEffect(data, baseAir, isDesert, isBadlands, isSwamp, inSnow, isGlacial);
+                    armorEffect += shift;
+                    if (shift <= -0.8) data.armorStatus = (data.hasRoadrunnerBoots && (isDesert || isBadlands)) ? 5 : 4;
+                }
             }
             data.dbgArmorEffect = armorEffect;
 
-            // Acclimatization felt tolerance shift (true scenario never lies!)
+            if (TemperatureConfig.COMMON.enableEnchantmentSynergy.get()) {
+                double preEnchAir = shelteredAmbient + wetnessEffect + blockNet + fanEffect + armorEffect;
+                if (data.enchantHeatShield > 0.05 && (isNether || preEnchAir > 26.5 || data.cachedLavaProx > 0.25)) {
+                    enchantEffect -= Math.min(data.enchantHeatShield, Math.max(0.0, preEnchAir - 22.0));
+                }
+                if (data.enchantColdComfort > 0.05 && preEnchAir < 16.0) {
+                    enchantEffect += Math.min(data.enchantColdComfort, 16.0 - preEnchAir);
+                }
+            }
+            data.dbgEnchantEffect = enchantEffect;
+
+            // Acclimatization felt tolerance shift
             double acclimEffect = 0.0;
-            double roughAir = shelteredAmbient + wetnessEffect + activityOffset + blockNet + fanEffect + armorEffect;
+            double roughAir = shelteredAmbient + wetnessEffect + activityOffset + blockNet + fanEffect + armorEffect + enchantEffect;
             if (TemperatureConfig.COMMON.enableAcclimatization.get() && Math.abs(data.acclimation) > 0.05) {
                 if (data.acclimation < 0 && roughAir < 16.0) {
                     acclimEffect = Math.min(-data.acclimation * 3.8, 16.0 - roughAir);
@@ -1928,34 +1931,39 @@ public class FoliosTemperature {
             }
             data.dbgAcclimEffect = acclimEffect;
 
-            // Alcohol vasodilation: feels slightly cozy short-term, loses heat faster in freezing air!
+            // Alcohol vasodilation
             double alcoholFeel = 0.0;
             if (data.alcoholTicks > 0 && TemperatureConfig.COMMON.enableAlcoholEffects.get()) {
-                alcoholFeel = 0.75; // false short-term warmth
+                alcoholFeel = 0.75;
                 if (roughAir < 8.0) {
-                    alcoholFeel -= 1.8; // actually drains core heat faster!
+                    alcoholFeel -= 1.8;
                     TemperatureEffects.whisper(player, data, "alcohol_cold_loss", 0xE89B78, 1800, false);
                 }
             }
 
-            // Hazards (respects Leather Boots inside Powder Snow!)
+            // Hazards (Leather boots block powder snow trap!)
             double hazardOffset = 0.0, hazardSpeed = 1.0;
+            boolean directHazardTouch = player.isInLava() || currentlyOnFire || (player.isInPowderSnow && !data.hasInsulatedBoots);
             if (player.isInLava()) { hazardOffset += 30.0; hazardSpeed = 12.0; }
             else if (currentlyOnFire) { hazardOffset += 18.0; hazardSpeed = 5.0; }
             if (player.isInPowderSnow) {
                 if (data.hasInsulatedBoots) {
-                    hazardOffset -= 2.5; // leather boots block trap freeze!
+                    hazardOffset -= 2.5;
                     TemperatureEffects.whisper(player, data, "leather_boots_snow", 0xB8E0F8, 2400, false);
                 } else {
                     hazardOffset -= 18.0;
                     hazardSpeed = 4.0;
                 }
             }
+            // Cancel corpse-run grace early only if player walks directly into lethal lava/fire/powder snow
+            if (data.corpseRunGrace && directHazardTouch) {
+                data.corpseRunGrace = false;
+                data.graceTicks = 0;
+            }
 
             double perceivedAmbient = roughAir + acclimEffect + alcoholFeel + hazardOffset;
             data.dbgAmbient = perceivedAmbient;
 
-            // Lava proximity guarantee (fixes Cold Sweat "freezing beside lava" bug!)
             if (data.cachedLavaProx > 0.35 && perceivedAmbient < 24.0) {
                 perceivedAmbient = Mth.lerp(Mth.clamp((data.cachedLavaProx - 0.35) / 0.45, 0.0, 1.0), perceivedAmbient, 30.0);
             }
@@ -1968,23 +1976,23 @@ public class FoliosTemperature {
             } else {
                 rawTarget = 37.35 + Math.pow((perceivedAmbient - 27.0) / 5.2, 1.18);
             }
-            // Gentle armor core stabilization
             double armorStab = Mth.clamp(data.armorColdBonus * 0.015, 0.0, 0.12);
             double targetCore = Mth.lerp(armorStab, rawTarget, TemperatureState.NEUTRAL_C);
             targetCore += Math.sin(((dayTick - 3000L) / 24000.0) * Math.PI * 2.0) * 0.25;
 
-            double thirstRatio = TemperatureCompat.pollThirstRatioAndDrinkCheck(player, data);
+            double thirstRatio = TemperatureCompat.pollThirstRatioAndDrinkCheck(player, data, inRain);
             boolean starving = player.getFoodData().getFoodLevel() <= 4;
             boolean dehydrated = thirstRatio < 0.30;
 
-            boolean directHazard = hazardSpeed > 1.1 || data.cachedLavaProx > 0.45 || (inWater && ambientC < 0.0) || isNether;
+            boolean directHazard = hazardSpeed > 1.1 || data.cachedLavaProx > 0.45 || (inWater && !heatedBath && ambientC < 0.0) || isNether;
             if (!directHazard) targetCore = Mth.clamp(targetCore, starving ? 32.8 : 33.8, dehydrated ? 40.7 : 39.7);
             if (inWater && player.hasEffect(MobEffects.CONDUIT_POWER)) {
                 targetCore = Mth.clamp(targetCore, 36.2, 37.6);
                 TemperatureEffects.whisper(player, data, "conduit_steady", 0x76E4E8, 3600, false);
             }
 
-            // Food / spicy buffers
+            // Drink/Spicy buffers + separate mild Hearty Meal warmth
+            if (data.mealTicks > 0) targetCore += 0.55;
             if (data.foodBuffTicks > 0) {
                 data.foodBuffTicks--;
                 targetCore += data.foodBuffTemp;
@@ -2001,9 +2009,10 @@ public class FoliosTemperature {
                 }
             }
             if (data.bedWarmthTicks > 0 && targetCore < 36.8) targetCore = Mth.lerp(0.65, targetCore, 37.0);
+            if (heatedBath && targetCore < 37.0) targetCore = Mth.lerp(0.45, targetCore, 37.1);
             if (data.comfortTicks > 0) {
                 data.comfortTicks--;
-                if (data.comfortType == 1 && targetCore < 36.5) targetCore += 0.7; // brief Cold Guard
+                if (data.comfortType == 1 && targetCore < 36.5) targetCore += 0.7;
                 else if (data.comfortType == 2 && targetCore > 37.4) targetCore -= 1.25;
                 else if ((data.comfortType == 3 || data.comfortType == 4) && (targetCore < 36.5 || targetCore > 37.6)) {
                     targetCore = Mth.lerp(0.35, targetCore, 37.0);
@@ -2016,7 +2025,7 @@ public class FoliosTemperature {
             if (player.hasEffect(MobEffects.FIRE_RESISTANCE) && targetCore > 38.8) targetCore = 38.8;
             data.targetTemp = targetCore;
 
-            // 14. 3-Phase thermal inertia + sudden opposite-climate penalty + smooth Fire Res cooldown!
+            // 14. Thermal inertia & adaptation modifiers
             double diff = targetCore - data.bodyTemp;
             double baseRate = (data.bodyTemp >= 36.0 && data.bodyTemp <= 37.8)
                     ? 0.065 + Math.min(0.08, Math.abs(diff) * 0.02)
@@ -2026,10 +2035,9 @@ public class FoliosTemperature {
                 else if (diff > 0 && data.bodyTemp > 38.3 && !dehydrated) baseRate *= (data.bodyTemp > 39.5 ? 0.22 : 0.42);
             }
             if ((data.bodyTemp < 36.2 && diff > 0) || (data.bodyTemp > 37.8 && diff < 0)) baseRate *= 1.55;
-            if (warmingHandsNow && diff > 0) baseRate *= 1.35;
-            if (inWater && diff < 0) baseRate *= 2.0;
+            if (warmingHandsNow && diff > 0) baseRate *= (huddle ? 1.65 : 1.35);
+            if (inWater && !heatedBath && diff < 0) baseRate *= 2.0;
 
-            // Opposite-climate acclimatization vulnerability!
             if (TemperatureConfig.COMMON.enableAcclimatization.get()) {
                 if (data.acclimation < -0.25 && diff > 0 && perceivedAmbient > 27.0) {
                     baseRate *= 1.0 + (-data.acclimation * 0.35);
@@ -2037,11 +2045,9 @@ public class FoliosTemperature {
                     baseRate *= 1.0 + (data.acclimation * 0.35);
                 }
             }
-            // Thermal Shock amplification
             if (data.shockTicks > 0 && ((data.shockSign < 0 && diff < 0) || (data.shockSign > 0 && diff > 0))) {
                 baseRate *= 1.35;
             }
-            // Alcohol speeds real core cooling in freezing air
             if (data.alcoholTicks > 0 && diff < 0 && perceivedAmbient < 8.0) {
                 baseRate *= 1.35;
             }
@@ -2049,14 +2055,16 @@ public class FoliosTemperature {
 
             if (data.graceTicks > 0) {
                 data.graceTicks--;
-                if (hazardSpeed <= 1.1) baseRate *= 0.35;
-                if (data.graceTicks == 0 && !data.graceEndedAnnounced) {
-                    data.graceEndedAnnounced = true;
-                    TemperatureEffects.whisper(player, data, "grace_period_end", 0xC8D4E0, 6000, false);
+                if (hazardSpeed <= 1.1) baseRate *= (data.corpseRunGrace ? 0.20 : 0.35);
+                if (data.graceTicks == 0) {
+                    data.corpseRunGrace = false;
+                    if (!data.graceEndedAnnounced) {
+                        data.graceEndedAnnounced = true;
+                        TemperatureEffects.whisper(player, data, "grace_period_end", 0xC8D4E0, 6000, false);
+                    }
                 }
             }
 
-            // Smooth Fire Res cool-down (no 1-tick teleport from 41.5 -> 38.8!)
             double maxStep = baseRate * dt;
             if (player.hasEffect(MobEffects.FIRE_RESISTANCE) && data.bodyTemp > 38.8 && diff < 0) {
                 maxStep = Math.max(maxStep, 0.90 * dt);
@@ -2067,7 +2075,6 @@ public class FoliosTemperature {
             data.bodyTemp = nextTemp;
             data.ratePerSec = (data.bodyTemp - oldTemp) / dt;
 
-            // Body transitions (real-world physiology: heat-adapted players sweat slightly earlier!)
             double sweatThreshold = (data.acclimation > 0.35) ? 38.85 : 39.2;
             boolean shivNow = data.bodyTemp < 35.0;
             boolean sweatNow = data.bodyTemp >= sweatThreshold;
@@ -2079,7 +2086,6 @@ public class FoliosTemperature {
             if (data.bodyTemp < 35.8) data.hadColdStress = true;
             if (data.bodyTemp > 38.2) data.hadHeatStress = true;
 
-            // Comfort Streak ("Thriving" after 60s steadily Balanced outside grace!)
             if (TemperatureConfig.COMMON.enableComfortStreaks.get()
                     && data.graceTicks == 0
                     && data.bodyTemp >= 36.5 && data.bodyTemp <= 37.4) {
@@ -2118,13 +2124,15 @@ public class FoliosTemperature {
                 TemperatureEffects.whisper(player, data, "drying_fire", 0xD8E8F5, 1400, false);
             }
 
-            // Update scenario, badge & effect hint
-            data.scenarioTag = resolveScenario(player, data, inWater, inRain, inSnow, localRaining, localSnowing, isStorm,
+            boolean holdingFishingRod = player.getMainHandItem().is(Items.FISHING_ROD)
+                    || player.getOffhandItem().is(Items.FISHING_ROD);
+
+            data.scenarioTag = resolveScenario(player, data, inWater, heatedBath, inRain, inSnow, localRaining, localSnowing, isStorm,
                     isNether, isEnd, isDesert, isColdDesert, isBadlands, isSnowyBadlands, isSavanna, isJungle, isSwamp,
                     isVolcanic, isHotSprings, isGlacial, isOasis, isCherry, isAcacia, isOceanOrRiver, isBeach,
                     isDeepDark, isLushCave, isDripstone, isSoulNether, isWarpedNether, isCrimsonNether, isBasaltNether,
                     isEndSmall, isEndSulfur, isEndLush, dayTick, sunWave, ambientC, outdoorAmbient, dryness, y,
-                    heldNet, rainyHearth, snowyHearth, warmingHandsNow, hasRealCampfire, leakPull);
+                    heldNet, rainyHearth, snowyHearth, warmingHandsNow, hasRealCampfire, leakPull, huddle, holdingFishingRod);
 
             data.envBadgeId = computeEnvBadgeId(data, inWater, isNether, isEnd);
             data.effectHintKey = computeEffectHintKey(player, data, TemperatureState.fromCelsius(data.bodyTemp));
@@ -2151,18 +2159,68 @@ public class FoliosTemperature {
             }
         }
 
-        private static void updateArmorInsulation(ServerPlayer player, TemperatureData.PlayerTempData data) {
+        private static double computeAlexGearEffect(TemperatureData.PlayerTempData data, double baseAir,
+                                                    boolean isDesert, boolean isBadlands, boolean isSwamp,
+                                                    boolean inSnow, boolean isGlacial) {
+            double shift = 0.0;
+            if (data.alexGearShift < 0) { // froststalker_helmet: cools in heat, slight chill in snow
+                if (baseAir > 24.0) shift -= 1.5;
+                else if (inSnow || isGlacial || baseAir < 2.0) shift -= 0.8;
+            }
+            if (data.hasRoadrunnerBoots && (isDesert || isBadlands)) shift -= 1.2;
+            if (data.alexGearShift >= 1.0 && (isDesert || isSwamp || isBadlands || baseAir > 25.0)) shift -= 1.5;
+            return shift;
+        }
+
+        private static int getEnchantLevelSafe(ServerLevel level, ItemStack stack, ResourceKey<Enchantment> key) {
+            try {
+                Optional<Holder.Reference<Enchantment>> holder = level.registryAccess()
+                        .registryOrThrow(Registries.ENCHANTMENT).getHolder(key);
+                return holder.map(stack::getEnchantmentLevel).orElse(0);
+            } catch (Throwable ignored) {
+                return 0;
+            }
+        }
+
+        private static void updateArmorAndEnchantments(ServerPlayer player, ServerLevel level, TemperatureData.PlayerTempData data) {
             double cold = 0.0, metal = 0.0, netherShield = 0.0, windBlock = 0.0;
-            boolean leatherBoots = false;
+            double alexMarker = 0.0;
+            int fireProtSum = 0, frostWalkerLvl = 0, respirationLvl = 0;
+            boolean leatherBoots = false, roadrunnerBoots = false;
 
             EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
             double[] weights = {0.9, 1.4, 1.1, 0.8};
             for (int i = 0; i < slots.length; i++) {
                 ItemStack st = player.getItemBySlot(slots[i]);
-                if (st.isEmpty() || !(st.getItem() instanceof ArmorItem armor)) continue;
-                String id = armor.getDescriptionId().toLowerCase(Locale.ROOT);
+                if (st.isEmpty()) continue;
+
+                fireProtSum += getEnchantLevelSafe(level, st, Enchantments.FIRE_PROTECTION);
+                if (slots[i] == EquipmentSlot.FEET) {
+                    frostWalkerLvl = Math.max(frostWalkerLvl, getEnchantLevelSafe(level, st, Enchantments.FROST_WALKER));
+                }
+                if (slots[i] == EquipmentSlot.HEAD) {
+                    respirationLvl = Math.max(respirationLvl, getEnchantLevelSafe(level, st, Enchantments.RESPIRATION));
+                }
+
+                if (!(st.getItem() instanceof ArmorItem armor)) continue;
+                String id = BuiltInRegistries.ITEM.getKey(armor).toString().toLowerCase(Locale.ROOT);
                 List<String> t = tokenize(id);
                 double w = weights[i];
+
+                if (id.contains("froststalker_helmet")) {
+                    alexMarker -= 1.0;
+                    continue;
+                }
+                if (id.contains("crocodile_chestplate")) {
+                    alexMarker += 1.5;
+                    windBlock += 0.06 * w;
+                    continue;
+                }
+                if (id.contains("roadrunner_boots")) {
+                    roadrunnerBoots = true;
+                    alexMarker += 0.5;
+                    continue;
+                }
 
                 if (isInsulatingArmor(armor, t)) {
                     cold += 1.1 * w;
@@ -2172,23 +2230,25 @@ public class FoliosTemperature {
                     cold += 0.20 * w;
                     windBlock += 0.10 * w;
                     metal += 0.45 * w;
-                    netherShield += 0.60 * w; // ~2.5C Nether ambient ward
-                } else if (armor.getMaterial().is(ArmorMaterials.IRON) || armor.getMaterial().is(ArmorMaterials.DIAMOND)) {
+                    netherShield += 0.65 * w;
+                } else if (armor.getMaterial().is(ArmorMaterials.IRON)) {
                     windBlock += 0.09 * w;
                     metal += 0.42 * w;
                 } else if (armor.getMaterial().is(ArmorMaterials.GOLD)) {
-                    cold += 0.25 * w;
                     windBlock += 0.06 * w;
                     metal += 0.30 * w;
-                } else if (armor.getMaterial().is(ArmorMaterials.CHAIN)) {
-                    windBlock += 0.03 * w; // breathable!
                 }
+                // Diamond intentionally omitted from sun-heating metals!
             }
             data.armorColdBonus = cold;
             data.armorMetalSunHeat = metal;
             data.armorNetherShield = netherShield;
             data.armorWindBlock = Mth.clamp(windBlock, 0.0, 0.50);
             data.hasInsulatedBoots = leatherBoots;
+            data.hasRoadrunnerBoots = roadrunnerBoots;
+            data.alexGearShift = alexMarker;
+            data.enchantHeatShield = Math.min(3.5, fireProtSum * 0.25); // up to Fire Prot IV x 4 = -3.5°C ambient heat
+            data.enchantColdComfort = Math.min(1.8, frostWalkerLvl * 0.6) + Math.min(1.2, respirationLvl * 0.4);
         }
 
         private static int computeEnvBadgeId(TemperatureData.PlayerTempData data, boolean inWater, boolean isNether, boolean isEnd) {
@@ -2265,14 +2325,20 @@ public class FoliosTemperature {
                 else if (dayTick >= 13000L && dayTick <= 23000L) TemperatureEffects.whisper(player, data, "campfire_night", 0xF0AE64, 2800, false);
                 else if (data.lastWindFactor > 0.55) TemperatureEffects.whisper(player, data, "campfire_wind", 0xE8BA84, 2800, false);
             }
-            if (data.cachedMildHeat > 1.0) {
-                if (data.cachedBlazeBurner) TemperatureEffects.whisper(player, data, "blaze_burner_heat", 0xFF9A3C, 3000, false);
-                else if (data.cachedStoveProx > 0.2) TemperatureEffects.whisper(player, data, "kitchen_stove", 0xF0BE74, 3000, false);
+            if (data.cachedBlazeBurner) {
+                TemperatureEffects.whisper(player, data, "blaze_burner_heat", 0xFF9A3C, 3000, false);
+            } else if (data.cachedHeatingCask) {
+                TemperatureEffects.whisper(player, data, "heating_cask", 0xF0B272, 3000, false);
+            } else if (data.cachedMildHeat > 1.0) {
+                if (data.cachedStoveProx > 0.2) TemperatureEffects.whisper(player, data, "kitchen_stove", 0xF0BE74, 3000, false);
                 else if (data.cachedBlastFurnace) TemperatureEffects.whisper(player, data, "blast_furnace_heat", 0xEE9648, 3000, false);
                 else if (data.cachedSmoker) TemperatureEffects.whisper(player, data, "smoker_aroma", 0xE6B87A, 3000, false);
                 else if (data.cachedFurnace) TemperatureEffects.whisper(player, data, "furnace_glow", 0xE8AE68, 3000, false);
                 else if (data.cachedBrewing) TemperatureEffects.whisper(player, data, "brewing_warmth", 0xD8B4E8, 3200, false);
                 else if (data.cachedCandle) TemperatureEffects.whisper(player, data, "candle_glow", 0xF2CE84, 3400, false);
+            }
+            if (data.cachedIceCrate) {
+                TemperatureEffects.whisper(player, data, "ice_crate_cool", 0x8CE2FF, 3200, false);
             }
             if (data.shelterKind == ShelterKind.TREE_SHADE) {
                 if (isCherry) TemperatureEffects.whisper(player, data, "cherry_shade", 0xF5C8DC, 3200, false);
@@ -2353,8 +2419,9 @@ public class FoliosTemperature {
         }
 
         private static String resolveScenario(ServerPlayer player, TemperatureData.PlayerTempData data,
-                                              boolean inWater, boolean inRain, boolean inSnow, boolean localRaining, boolean localSnowing,
-                                              boolean isStorm, boolean isNether, boolean isEnd, boolean isDesert, boolean isColdDesert,
+                                              boolean inWater, boolean heatedBath, boolean inRain, boolean inSnow,
+                                              boolean localRaining, boolean localSnowing, boolean isStorm,
+                                              boolean isNether, boolean isEnd, boolean isDesert, boolean isColdDesert,
                                               boolean isBadlands, boolean isSnowyBadlands, boolean isSavanna, boolean isJungle,
                                               boolean isSwamp, boolean isVolcanic, boolean isHotSprings, boolean isGlacial, boolean isOasis,
                                               boolean isCherry, boolean isAcacia, boolean isOceanOrRiver, boolean isBeach,
@@ -2363,7 +2430,7 @@ public class FoliosTemperature {
                                               boolean isEndSmall, boolean isEndSulfur, boolean isEndLush,
                                               long dayTick, double sunWave, double ambientC, double outdoorAmbient, double dryness, int y,
                                               double heldNet, boolean rainyHearth, boolean snowyHearth, boolean warmingHandsNow,
-                                              boolean hasRealCampfire, double leakPull) {
+                                              boolean hasRealCampfire, double leakPull, boolean huddle, boolean holdingFishingRod) {
             if (data.scenarioOverrideTicks > 0 && !data.scenarioOverride.isEmpty()) return data.scenarioOverride;
             if (player.isInLava()) return "In Lava";
             if (player.isOnFire()) return "On Fire";
@@ -2374,6 +2441,8 @@ public class FoliosTemperature {
             if (data.cachedFanKind == 1) return "Blaze Fan";
             if (data.cachedFanKind == 3) return "Ice Fan";
             if (data.cachedFanKind == 2) return "Water Fan";
+            if (data.cachedFanSuctionVent) return "Fan Exhaust";
+            if (heatedBath) return isHotSprings ? "Hot Spring" : "Warm Bath";
             if (inWater) {
                 if (ambientC < 0.0) return "Icy Swim";
                 if (outdoorAmbient < 12.0) return "Cold Swim";
@@ -2382,8 +2451,9 @@ public class FoliosTemperature {
             }
             if (warmingHandsNow) {
                 if (data.cachedSoulCampfireProx > data.cachedCampfireProx) return "Soul Flame";
-                return data.cachedNearbyPlayers > 0 ? "Shared Campfire" : "Warming Hands";
+                return huddle ? "Campfire Huddle" : "Warming Hands";
             }
+            if (data.cachedHomeHearth) return "Home Hearth";
             if (rainyHearth) return data.indoorHeatBuildup > 0.72 ? "Warm Rainy Cabin" : "Rainy Hearth";
             if (snowyHearth) return data.indoorHeatBuildup > 0.72 ? "Warm Snowy Cabin" : "Snowy Hearth";
             if (data.wetness > 0.18) {
@@ -2401,32 +2471,37 @@ public class FoliosTemperature {
                 if (leakPull < -1.2) return data.cachedOpenDoor ? "Open Door Draft" : (data.roomTempOffset > 1.0 ? "Warm Escape" : "Cold Leak");
                 if (leakPull > 1.2) return "Hot Draft";
             }
-            if (data.shelterKind == ShelterKind.INDOORS && (hasRealCampfire || data.cachedStoveProx > 0.18 || data.cachedBlazeBurner)) {
+            if (data.shelterKind == ShelterKind.INDOORS && (hasRealCampfire || data.cachedStoveProx > 0.18 || data.cachedBlazeBurner || data.cachedHeatingCask)) {
+                if (data.cachedChimneyFlue) return "Chimney Hearth";
                 if (data.cachedVentilation < 0.40) return data.indoorHeatBuildup > 0.78 ? "Stuffy Hearth" : (data.indoorHeatBuildup > 0.50 ? "Needs Vent" : "Trapped Warmth");
                 if (data.cachedVentilation > 0.72) return "Vented Hearth";
                 return outdoorAmbient < 10.0 ? "Cozy Cabin" : "Hearth Room";
             }
             if (hasRealCampfire) {
+                if (huddle) return "Campfire Huddle";
                 if (outdoorAmbient < 4.0) return "Campfire in Snow";
                 if (dayTick >= 13000L && dayTick <= 23000L) return "Campfire Night";
                 if (data.lastWindFactor > 0.60) return "Campfire Breeze";
                 return data.cachedSoulCampfireProx > data.cachedCampfireProx ? "Soul Campfire" : "By Campfire";
             }
+            if (data.cachedBlazeBurner) return "Blaze Burner";
+            if (data.cachedHeatingCask) return "Heating Cask";
             if (data.cachedMagmaProx > 0.35) return "Magma Heat";
             if (data.cachedMildHeat > 1.2) {
-                return data.cachedBlazeBurner ? "Blaze Burner"
-                        : (data.cachedStoveProx > 0.18 ? "Kitchen Stove"
+                return data.cachedStoveProx > 0.18 ? "Kitchen Stove"
                         : (data.cachedBlastFurnace ? "Blast Furnace" : (data.cachedSmoker ? "Smoker Glow"
-                        : (data.cachedFurnace ? "Furnace Glow" : (data.cachedCandle ? "Candle Glow" : "Warm Glow")))));
+                        : (data.cachedFurnace ? "Furnace Glow" : (data.cachedCandle ? "Candle Glow" : "Warm Glow"))));
             }
-            if (data.cachedColdHeat > 2.5) return "Near Ice";
+            if (data.cachedColdHeat > 2.5) return data.cachedIceCrate ? "Ice Crate" : "Near Ice";
             if (data.bedWarmthTicks > 0) return "Bed Warmth";
             if (data.foodBuffTicks > 0) {
                 if (data.foodBuffKind == 1) return "Hot Meal";
                 if (data.foodBuffKind == 2) return "Cool Drink";
-                if (data.foodBuffKind == 3) return "Hearty Meal";
                 if (data.foodBuffKind == 4) return "Spicy Kick";
                 if (data.foodBuffKind == 5) return "Spicy Sweat";
+            }
+            if (holdingFishingRod && (isBeach || isOceanOrRiver) && data.bodyTemp >= 36.2 && data.bodyTemp <= 37.7) {
+                return "Quiet Fishing";
             }
             if (heldNet <= -1.2 && data.bodyTemp > 37.3) return "Chilled Pack";
             if (heldNet >= 1.2 && (outdoorAmbient < 14.0 || y < 48)) return "Torch Warmth";
@@ -2449,6 +2524,7 @@ public class FoliosTemperature {
                 return data.roomTempOffset < -2.0 ? "Trapped Chill" : (y < -20 ? "Deep Cavern" : "In Cave");
             }
             if (data.shelterKind == ShelterKind.INDOORS) {
+                if (data.cachedInSableShip) return "Airship Cabin";
                 if (isEnd) return "End Shelter";
                 if (isNether) return "Nether Hub";
                 if (localRaining) return isStorm ? "Storm Shelter" : "Rain Shelter";
@@ -2499,7 +2575,7 @@ public class FoliosTemperature {
             Entity v = player.getVehicle();
             if (v == null || v.isUnderWater()) return false;
             if (v instanceof Boat) return true;
-            String id = v.getType().getDescriptionId().toLowerCase(Locale.ROOT);
+            String id = BuiltInRegistries.ENTITY_TYPE.getKey(v.getType()).toString().toLowerCase(Locale.ROOT);
             return id.contains("boat") || id.contains("ship") || id.contains("raft") || id.contains("canoe")
                     || id.contains("cog") || id.contains("brigg") || id.contains("galley") || id.contains("drakkar")
                     || id.contains("galleon") || id.contains("caravel") || id.contains("dhow")
@@ -2526,9 +2602,11 @@ public class FoliosTemperature {
         }
 
         private static boolean isCraftedBlock(BlockState s) {
-            if (s.is(BlockTags.PLANKS) || s.is(BlockTags.WOODEN_SLABS) || s.is(BlockTags.WOODEN_STAIRS)
-                    || s.is(BlockTags.DOORS) || s.is(BlockTags.TRAPDOORS) || s.is(BlockTags.WOOL)
-                    || s.is(BlockTags.TERRACOTTA) || s.is(BlockTags.STONE_BRICKS) || isGlassBlock(s)) {
+            // Includes BlockTags.LOGS so wooden starter huts aren't mistaken for caves!
+            if (s.is(BlockTags.PLANKS) || s.is(BlockTags.LOGS) || s.is(BlockTags.WOODEN_SLABS)
+                    || s.is(BlockTags.WOODEN_STAIRS) || s.is(BlockTags.DOORS) || s.is(BlockTags.TRAPDOORS)
+                    || s.is(BlockTags.WOOL) || s.is(BlockTags.TERRACOTTA) || s.is(BlockTags.STONE_BRICKS)
+                    || isGlassBlock(s)) {
                 return true;
             }
             Block b = s.getBlock();
@@ -2544,7 +2622,7 @@ public class FoliosTemperature {
         }
 
         private static boolean isNaturalRockOrSoil(BlockState s) {
-            if (isCraftedBlock(s) || s.is(BlockTags.LOGS)) return false;
+            if (isCraftedBlock(s)) return false;
             if (s.is(BlockTags.BASE_STONE_OVERWORLD) || s.is(BlockTags.BASE_STONE_NETHER)
                     || s.is(BlockTags.DIRT) || s.is(BlockTags.SAND) || s.is(BlockTags.SNOW)
                     || s.is(BlockTags.ICE) || s.is(C_ORES)) return true;
@@ -2583,10 +2661,13 @@ public class FoliosTemperature {
             BlockPos head = pos.above();
             int roofHits = 0, leafHits = 0, glassHits = 0, naturalRoof = 0, craftedHits = 0;
             int[] roofHeights = new int[9];
+            Arrays.fill(roofHeights, -1);
+            int roofVentCount = 0;
             BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
             for (int dx = -1; dx <= 1; dx++) {
                 for (int dz = -1; dz <= 1; dz++) {
+                    int idx = (dx + 1) * 3 + (dz + 1);
                     for (int dy = 1; dy <= 8; dy++) {
                         cursor.set(head.getX() + dx, head.getY() + dy, head.getZ() + dz);
                         if (!level.isLoaded(cursor)) break;
@@ -2596,8 +2677,12 @@ public class FoliosTemperature {
                             leafHits++;
                             break;
                         }
+                        if (isVentBlock(s)) {
+                            roofVentCount++; // Actual open trapdoor/bars/fence in roof!
+                            break;
+                        }
                         if (s.blocksMotion() || isGlassBlock(s)) {
-                            if (roofHits < 9) roofHeights[roofHits] = dy;
+                            roofHeights[idx] = dy;
                             roofHits++;
                             if (isGlassBlock(s)) glassHits++;
                             if (isCraftedBlock(s)) craftedHits++;
@@ -2608,11 +2693,16 @@ public class FoliosTemperature {
                 }
             }
 
-            // Median ceiling height avoids a single low beam/stair tricking the vent scan!
+            // Median ceiling height of SOLID hits only (never confuses sloped roofs with open vents!)
+            int validCount = 0;
+            int[] sortedHeights = new int[9];
+            for (int h : roofHeights) {
+                if (h > 0) sortedHeights[validCount++] = h;
+            }
             int medianCeiling = 8;
-            if (roofHits > 0) {
-                Arrays.sort(roofHeights, 0, roofHits);
-                medianCeiling = roofHeights[roofHits / 2];
+            if (validCount > 0) {
+                Arrays.sort(sortedHeights, 0, validCount);
+                medianCeiling = sortedHeights[validCount / 2];
             }
 
             int wallHits = 0, naturalWalls = 0, openVents = 0;
@@ -2661,21 +2751,7 @@ public class FoliosTemperature {
                 }
             }
 
-            int roofVentCount = 0;
             if (roofHits >= 5) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    for (int dz = -1; dz <= 1; dz++) {
-                        cursor.set(head.getX() + dx, head.getY() + medianCeiling, head.getZ() + dz);
-                        if (!level.isLoaded(cursor)) continue;
-                        BlockState s = level.getBlockState(cursor);
-                        if (s.isAir() || isVentBlock(s)) {
-                            roofVentCount++;
-                        } else {
-                            cursor.set(head.getX() + dx, head.getY() + medianCeiling + 1, head.getZ() + dz);
-                            if (level.isLoaded(cursor) && isVentBlock(level.getBlockState(cursor))) roofVentCount++;
-                        }
-                    }
-                }
                 int roofHoles = Math.max(0, 9 - roofHits);
                 leakSum += roofHoles * 0.10;
             }
@@ -2728,7 +2804,7 @@ public class FoliosTemperature {
                 if (level.isLoaded(m)) {
                     BlockState s = level.getBlockState(m);
                     if (s.blocksMotion() && !isGlassBlock(s) && !isDoorOpen(s) && !isVentBlock(s)) {
-                        return 0.28; // solid wall blocks ~72% of radiant heat/cold
+                        return 0.28;
                     }
                 }
             }
@@ -2741,6 +2817,22 @@ public class FoliosTemperature {
                     && (!s.hasProperty(CampfireBlock.WATERLOGGED) || !s.getValue(CampfireBlock.WATERLOGGED));
         }
 
+        /** Checks whether a campfire/stove has a working chimney flue leading up to open sky! */
+        private static boolean hasChimneyFlue(ServerLevel level, BlockPos firePos) {
+            BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+            for (int dy = 1; dy <= 10; dy++) {
+                m.set(firePos.getX(), firePos.getY() + dy, firePos.getZ());
+                if (!level.isLoaded(m)) return false;
+                if (level.canSeeSky(m)) return true;
+                BlockState s = level.getBlockState(m);
+                if (!s.isAir() && !isVentBlock(s) && s.blocksMotion()
+                        && !s.is(BlockTags.TRAPDOORS) && !s.is(Blocks.IRON_BARS)) {
+                    return false;
+                }
+            }
+            return level.canSeeSky(firePos.above(11));
+        }
+
         private static String getBlazeBurnerLevel(BlockState s) {
             for (Property<?> p : s.getProperties()) {
                 if (p.getName().equals("blaze")) {
@@ -2751,23 +2843,27 @@ public class FoliosTemperature {
         }
 
         private static boolean isLitHeatBlock(BlockState s) {
-            Block b = s.getBlock();
-            if (isLitCampfire(s)) return true;
-            if ((b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER)
-                    && s.hasProperty(BlockStateProperties.LIT) && s.getValue(BlockStateProperties.LIT)) return true;
-            if (b == Blocks.FIRE || b == Blocks.SOUL_FIRE || b == Blocks.LAVA || b == Blocks.MAGMA_BLOCK) return true;
-            String d = b.getDescriptionId().toLowerCase(Locale.ROOT);
-            if (d.contains("blaze_burner")) {
-                String lvl = getBlazeBurnerLevel(s);
-                return lvl.equals("kindled") || lvl.equals("seething") || lvl.equals("fading");
-            }
-            return d.contains("stove") && (!s.hasProperty(BlockStateProperties.LIT) || s.getValue(BlockStateProperties.LIT));
+            byte bk = classifyBlock(s.getBlock(), s);
+            return switch (bk) {
+                case BK_CAMPFIRE -> isLitCampfire(s);
+                case BK_FURNACE -> s.hasProperty(BlockStateProperties.LIT) && s.getValue(BlockStateProperties.LIT);
+                case BK_FIRE, BK_LAVA, BK_MAGMA, BK_BURNT_HOT, BK_HEAT_TAG -> true;
+                case BK_BLAZE_BURNER -> {
+                    String lvl = getBlazeBurnerLevel(s);
+                    yield lvl.equals("kindled") || lvl.equals("seething") || lvl.equals("fading");
+                }
+                case BK_STOVE -> !s.hasProperty(BlockStateProperties.LIT) || s.getValue(BlockStateProperties.LIT);
+                default -> false;
+            };
         }
 
         private static void updateNearbyBlocks(ServerLevel level, BlockPos center, TemperatureData.PlayerTempData data) {
             double campHeat = 0, lavaHeat = 0, fireHeat = 0, magmaHeat = 0, mildHeat = 0, coldHeat = 0;
             double campProx = 0, soulCampProx = 0, stoveProx = 0, lavaProx = 0, openFireProx = 0, magmaProx = 0;
-            boolean sawFurn = false, sawBlast = false, sawSmok = false, sawBrew = false, sawCandle = false, sawBlaze = false;
+            boolean sawFurn = false, sawBlast = false, sawSmok = false, sawBrew = false, sawCandle = false;
+            boolean sawBlaze = false, sawHeatingCask = false, sawIceCrate = false, sawChimney = false;
+            boolean sawBed = false;
+            int cozyDecorCount = 0;
 
             BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
             BlockPos.MutableBlockPos below = new BlockPos.MutableBlockPos();
@@ -2781,89 +2877,118 @@ public class FoliosTemperature {
                         if (!level.isLoaded(cursor)) continue;
                         BlockState state = level.getBlockState(cursor);
                         if (state.isAir()) continue;
-                        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                        if (dist > 4.5) continue;
 
                         Block b = state.getBlock();
-                        ResourceLocation key = BuiltInRegistries.BLOCK.getKey(b);
-                        String ns = key.getNamespace();
-                        String path = key.getPath();
+                        byte bk = classifyBlock(b, state);
+                        if (bk == BK_INERT) continue;
+
+                        if (bk == BK_BED) { sawBed = true; continue; }
+                        if (bk == BK_COZY_DECOR) { cozyDecorCount++; continue; }
+
+                        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                        if (dist > 4.5) continue;
 
                         double occ = occlusionFactor(level, center, bx, by, bz, dist);
                         double falloff = (1.0 / (1.0 + dist * 0.75)) * occ;
                         double prox = Mth.clamp(1.0 - dist / 4.3, 0.0, 1.0) * occ;
 
-                        if (b == Blocks.LAVA || b == Blocks.LAVA_CAULDRON) {
-                            lavaHeat += 13.5 * falloff;
-                            lavaProx = Math.max(lavaProx, prox);
-                        } else if (isLitCampfire(state)) {
-                            if (b == Blocks.SOUL_CAMPFIRE) {
-                                campHeat += 7.2 * falloff;
-                                soulCampProx = Math.max(soulCampProx, prox);
-                            } else {
-                                campHeat += 10.5 * falloff;
-                                campProx = Math.max(campProx, prox);
+                        switch (bk) {
+                            case BK_LAVA -> {
+                                lavaHeat += 13.5 * falloff;
+                                lavaProx = Math.max(lavaProx, prox);
                             }
-                        } else if (b == Blocks.FIRE || b == Blocks.SOUL_FIRE) {
-                            fireHeat += (b == Blocks.SOUL_FIRE ? 6.5 : 9.5) * falloff;
-                            openFireProx = Math.max(openFireProx, prox);
-                        } else if (b == Blocks.MAGMA_BLOCK) {
-                            magmaHeat += 4.5 * falloff;
-                            magmaProx = Math.max(magmaProx, prox);
-                        } else if (ns.equals("burnt") && (path.contains("smolder") || path.contains("ember") || path.contains("blaze") || path.contains("fire_barrel"))) {
-                            fireHeat += 8.2 * falloff;
-                            openFireProx = Math.max(openFireProx, prox * 0.85);
-                        } else if (path.contains("blaze_burner")) {
-                            String bl = getBlazeBurnerLevel(state);
-                            if (bl.equals("seething")) {
-                                fireHeat += 11.0 * falloff;
-                                sawBlaze = true;
-                                stoveProx = Math.max(stoveProx, prox * 0.9);
-                            } else if (bl.equals("kindled")) {
-                                mildHeat += 7.5 * falloff;
-                                sawBlaze = true;
-                                stoveProx = Math.max(stoveProx, prox * 0.9);
-                            } else if (bl.equals("fading")) {
-                                mildHeat += 3.0 * falloff;
-                                sawBlaze = true;
+                            case BK_CAMPFIRE -> {
+                                if (isLitCampfire(state)) {
+                                    if (b == Blocks.SOUL_CAMPFIRE) {
+                                        campHeat += 7.2 * falloff;
+                                        soulCampProx = Math.max(soulCampProx, prox);
+                                    } else {
+                                        campHeat += 10.5 * falloff;
+                                        campProx = Math.max(campProx, prox);
+                                    }
+                                    if (!sawChimney && data.shelterKind == ShelterKind.INDOORS
+                                            && ((state.hasProperty(CampfireBlock.SIGNAL_FIRE) && state.getValue(CampfireBlock.SIGNAL_FIRE))
+                                            || hasChimneyFlue(level, cursor))) {
+                                        sawChimney = true;
+                                    }
+                                }
                             }
-                        } else if (path.contains("heating_cask")) {
-                            mildHeat += 4.0 * falloff;
-                            stoveProx = Math.max(stoveProx, prox * 0.75);
-                        } else if (path.contains("ice_crate")) {
-                            coldHeat += 5.5 * falloff;
-                        } else if (state.is(HEAT_SOURCES)) {
-                            fireHeat += 8.0 * falloff;
-                            openFireProx = Math.max(openFireProx, prox * 0.8);
-                        } else if (path.contains("cooking_pot")) {
-                            below.set(bx, by - 1, bz);
-                            if (level.isLoaded(below) && isLitHeatBlock(level.getBlockState(below))) {
-                                mildHeat += 2.6 * falloff;
-                                stoveProx = Math.max(stoveProx, prox * 0.85);
+                            case BK_FIRE -> {
+                                fireHeat += (b == Blocks.SOUL_FIRE ? 6.5 : 9.5) * falloff;
+                                openFireProx = Math.max(openFireProx, prox);
                             }
-                        } else if (path.contains("stove") && (!state.hasProperty(BlockStateProperties.LIT) || state.getValue(BlockStateProperties.LIT))) {
-                            mildHeat += 3.2 * falloff;
-                            stoveProx = Math.max(stoveProx, prox * 0.85);
-                        } else if ((b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER)
-                                && state.hasProperty(BlockStateProperties.LIT) && state.getValue(BlockStateProperties.LIT)) {
-                            mildHeat += (b == Blocks.BLAST_FURNACE ? 4.0 : 3.0) * falloff;
-                            if (b == Blocks.FURNACE) sawFurn = true;
-                            if (b == Blocks.BLAST_FURNACE) sawBlast = true;
-                            if (b == Blocks.SMOKER) sawSmok = true;
-                        } else if (b == Blocks.BREWING_STAND) {
-                            boolean active = (state.hasProperty(BrewingStandBlock.HAS_BOTTLE[0]) && state.getValue(BrewingStandBlock.HAS_BOTTLE[0]))
-                                    || (state.hasProperty(BrewingStandBlock.HAS_BOTTLE[1]) && state.getValue(BrewingStandBlock.HAS_BOTTLE[1]))
-                                    || (state.hasProperty(BrewingStandBlock.HAS_BOTTLE[2]) && state.getValue(BrewingStandBlock.HAS_BOTTLE[2]));
-                            if (active) { mildHeat += 1.6 * falloff; sawBrew = true; }
-                        } else if (state.is(BlockTags.CANDLES) && state.hasProperty(BlockStateProperties.LIT) && state.getValue(BlockStateProperties.LIT)) {
-                            mildHeat += 1.2 * falloff;
-                            sawCandle = true;
-                        } else if (state.is(MILD_HEAT_SOURCES) || b == Blocks.TORCH || b == Blocks.WALL_TORCH
-                                || b == Blocks.LANTERN || b == Blocks.SOUL_LANTERN || b == Blocks.JACK_O_LANTERN) {
-                            mildHeat += 2.2 * falloff;
-                        } else if (state.is(COLD_SOURCES) || b == Blocks.ICE || b == Blocks.PACKED_ICE
-                                || b == Blocks.BLUE_ICE || b == Blocks.POWDER_SNOW || b == Blocks.SNOW_BLOCK) {
-                            coldHeat += 5.0 * falloff;
+                            case BK_MAGMA -> {
+                                magmaHeat += 4.5 * falloff;
+                                magmaProx = Math.max(magmaProx, prox);
+                            }
+                            case BK_BURNT_HOT -> {
+                                fireHeat += 8.2 * falloff;
+                                openFireProx = Math.max(openFireProx, prox * 0.85);
+                            }
+                            case BK_BLAZE_BURNER -> {
+                                String bl = getBlazeBurnerLevel(state);
+                                if (bl.equals("seething")) {
+                                    fireHeat += 11.0 * falloff;
+                                    sawBlaze = true;
+                                    stoveProx = Math.max(stoveProx, prox * 0.9);
+                                } else if (bl.equals("kindled")) {
+                                    mildHeat += 7.5 * falloff;
+                                    sawBlaze = true;
+                                    stoveProx = Math.max(stoveProx, prox * 0.9);
+                                } else if (bl.equals("fading")) {
+                                    mildHeat += 3.0 * falloff;
+                                    sawBlaze = true;
+                                }
+                            }
+                            case BK_HEATING_CASK -> {
+                                mildHeat += 4.0 * falloff;
+                                sawHeatingCask = true;
+                                stoveProx = Math.max(stoveProx, prox * 0.75);
+                            }
+                            case BK_ICE_CRATE -> {
+                                coldHeat += 5.5 * falloff;
+                                sawIceCrate = true;
+                            }
+                            case BK_HEAT_TAG -> {
+                                fireHeat += 8.0 * falloff;
+                                openFireProx = Math.max(openFireProx, prox * 0.8);
+                            }
+                            case BK_COOKING_POT -> {
+                                below.set(bx, by - 1, bz);
+                                if (level.isLoaded(below) && isLitHeatBlock(level.getBlockState(below))) {
+                                    mildHeat += 2.6 * falloff;
+                                    stoveProx = Math.max(stoveProx, prox * 0.85);
+                                }
+                            }
+                            case BK_STOVE -> {
+                                if (!state.hasProperty(BlockStateProperties.LIT) || state.getValue(BlockStateProperties.LIT)) {
+                                    mildHeat += 3.2 * falloff;
+                                    stoveProx = Math.max(stoveProx, prox * 0.85);
+                                }
+                            }
+                            case BK_FURNACE -> {
+                                if (state.hasProperty(BlockStateProperties.LIT) && state.getValue(BlockStateProperties.LIT)) {
+                                    mildHeat += (b == Blocks.BLAST_FURNACE ? 4.0 : 3.0) * falloff;
+                                    if (b == Blocks.FURNACE) sawFurn = true;
+                                    if (b == Blocks.BLAST_FURNACE) sawBlast = true;
+                                    if (b == Blocks.SMOKER) sawSmok = true;
+                                }
+                            }
+                            case BK_BREWING -> {
+                                boolean active = (state.hasProperty(BrewingStandBlock.HAS_BOTTLE[0]) && state.getValue(BrewingStandBlock.HAS_BOTTLE[0]))
+                                        || (state.hasProperty(BrewingStandBlock.HAS_BOTTLE[1]) && state.getValue(BrewingStandBlock.HAS_BOTTLE[1]))
+                                        || (state.hasProperty(BrewingStandBlock.HAS_BOTTLE[2]) && state.getValue(BrewingStandBlock.HAS_BOTTLE[2]));
+                                if (active) { mildHeat += 1.6 * falloff; sawBrew = true; }
+                            }
+                            case BK_CANDLE -> {
+                                if (state.hasProperty(BlockStateProperties.LIT) && state.getValue(BlockStateProperties.LIT)) {
+                                    mildHeat += 1.2 * falloff;
+                                    sawCandle = true;
+                                }
+                            }
+                            case BK_MILD_TORCH, BK_MILD_TAG -> mildHeat += 2.2 * falloff;
+                            case BK_COLD_BLOCK, BK_COLD_TAG -> coldHeat += 5.0 * falloff;
+                            default -> {}
                         }
                     }
                 }
@@ -2889,56 +3014,90 @@ public class FoliosTemperature {
             data.cachedBrewing = sawBrew;
             data.cachedCandle = sawCandle;
             data.cachedBlazeBurner = sawBlaze;
+            data.cachedHeatingCask = sawHeatingCask;
+            data.cachedIceCrate = sawIceCrate;
+            data.cachedChimneyFlue = sawChimney;
+
+            boolean hasHeat = campProx > 0.15 || soulCampProx > 0.15 || stoveProx > 0.15 || sawFurn || sawSmok;
+            data.cachedHomeHearth = data.shelterKind == ShelterKind.INDOORS && hasHeat && sawBed && cozyDecorCount >= 2;
         }
 
-        /** Lightweight 6-ray scan for spinning Create Encased Fans blowing hot/cold/water streams! */
+        private static boolean isFanCatalyst(byte bk) {
+            return bk == BK_LAVA || bk == BK_FIRE || bk == BK_MAGMA || bk == BK_CAMPFIRE
+                    || bk == BK_BLAZE_BURNER || bk == BK_COLD_BLOCK || bk == BK_ICE_CRATE;
+        }
+
+        /**
+         * Fixed 6-ray Create Encased Fan scan:
+         * - Rays pass THROUGH ice, blue ice, ice crates, blaze burners, magma, water, lava, campfires!
+         * - Rays stop at solid glass walls (realistic airflow!).
+         * - Positive speed blows hot/cold/mist streams; negative suction speed vents stuffy rooms!
+         * - Range scales with RPM (4..11 blocks).
+         */
         private static void updateCreateFans(ServerLevel level, BlockPos center, TemperatureData.PlayerTempData data) {
             data.cachedFanKind = 0;
             data.cachedFanHeat = 0.0;
             data.cachedFanWind = 0.0;
+            data.cachedFanSuctionVent = false;
 
             BlockPos origin = center.above();
             BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
             for (Direction dir : Direction.values()) {
-                for (int dist = 1; dist <= 9; dist++) {
+                for (int dist = 1; dist <= 11; dist++) {
                     cursor.setWithOffset(origin, dir.getStepX() * dist, dir.getStepY() * dist, dir.getStepZ() * dist);
                     if (!level.isLoaded(cursor)) break;
                     BlockState s = level.getBlockState(cursor);
-                    String path = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
+                    if (s.isAir()) continue;
+                    Block b = s.getBlock();
+                    byte bk = classifyBlock(b, s);
+
+                    String path = BuiltInRegistries.BLOCK.getKey(b).getPath();
                     if (path.contains("encased_fan")) {
                         if (s.hasProperty(BlockStateProperties.FACING) && s.getValue(BlockStateProperties.FACING) == dir.getOpposite()) {
-                            if (TemperatureCompat.isCreateFanSpinning(level, cursor)) {
-                                int streamKind = 4; // plain breeze
-                                for (int k = dist - 1; k >= 1; k--) {
-                                    BlockPos mid = origin.relative(dir, k);
-                                    BlockState ms = level.getBlockState(mid);
-                                    Block mb = ms.getBlock();
-                                    if (mb == Blocks.LAVA || mb == Blocks.FIRE || mb == Blocks.SOUL_FIRE
-                                            || mb == Blocks.MAGMA_BLOCK || isLitCampfire(ms)
-                                            || (BuiltInRegistries.BLOCK.getKey(mb).getPath().contains("blaze_burner")
-                                            && isLitHeatBlock(ms))) {
-                                        streamKind = 1; // hot blast
-                                    } else if (mb == Blocks.ICE || mb == Blocks.PACKED_ICE || mb == Blocks.BLUE_ICE
-                                            || mb == Blocks.POWDER_SNOW || BuiltInRegistries.BLOCK.getKey(mb).getPath().contains("ice_crate")) {
-                                        streamKind = 3; // AC chill
-                                    } else if (mb == Blocks.WATER || mb == Blocks.WATER_CAULDRON) {
-                                        streamKind = 2; // evaporative mist
+                            float speed = TemperatureCompat.getCreateFanSpeed(level, cursor);
+                            float absRpm = Math.abs(speed);
+                            if (absRpm > 1.0f) {
+                                int maxReach = Mth.clamp(4 + Math.round(absRpm / 22.0f), 4, 11);
+                                if (dist <= maxReach) {
+                                    if (speed < 0.0f) {
+                                        // Suction fan actively pulls stale air out -> vents stuffiness!
+                                        data.cachedFanSuctionVent = true;
+                                        data.cachedFanWind = 0.35;
+                                        return;
                                     }
+                                    int streamKind = 4; // plain breeze
+                                    for (int k = dist - 1; k >= 1; k--) {
+                                        BlockPos mid = origin.relative(dir, k);
+                                        BlockState ms = level.getBlockState(mid);
+                                        if (ms.isAir()) continue;
+                                        byte mbk = classifyBlock(ms.getBlock(), ms);
+                                        if (mbk == BK_LAVA || mbk == BK_FIRE || mbk == BK_MAGMA
+                                                || (mbk == BK_CAMPFIRE && isLitCampfire(ms))
+                                                || (mbk == BK_BLAZE_BURNER && isLitHeatBlock(ms))) {
+                                            streamKind = 1;
+                                        } else if (mbk == BK_COLD_BLOCK || mbk == BK_ICE_CRATE) {
+                                            streamKind = 3;
+                                        } else if (ms.getBlock() == Blocks.WATER || ms.getBlock() == Blocks.WATER_CAULDRON) {
+                                            streamKind = 2;
+                                        }
+                                    }
+                                    data.cachedFanKind = streamKind;
+                                    data.cachedFanWind = 0.55;
+                                    if (streamKind == 1) data.cachedFanHeat = 6.5;
+                                    else if (streamKind == 2) data.cachedFanHeat = -3.5;
+                                    else if (streamKind == 3) data.cachedFanHeat = -6.5;
+                                    return;
                                 }
-                                data.cachedFanKind = streamKind;
-                                data.cachedFanWind = 0.55;
-                                if (streamKind == 1) data.cachedFanHeat = 6.5;
-                                else if (streamKind == 2) data.cachedFanHeat = -3.5;
-                                else if (streamKind == 3) data.cachedFanHeat = -6.5;
-                                return;
                             }
                         }
                         break;
                     }
-                    if (s.blocksMotion() && !isGlassBlock(s) && !isVentBlock(s)
-                            && s.getBlock() != Blocks.LAVA && s.getBlock() != Blocks.WATER
-                            && !(s.getBlock() instanceof CampfireBlock)) {
-                        break; // wall blocks airflow
+
+                    // Allow airflow through catalyst blocks, water, open doors, and vents; STOP at solid walls & solid glass!
+                    boolean allowThrough = isFanCatalyst(bk) || b == Blocks.WATER || b == Blocks.WATER_CAULDRON
+                            || isDoorOpen(s) || isVentBlock(s);
+                    if (!allowThrough && s.blocksMotion()) {
+                        break;
                     }
                 }
             }
@@ -2983,18 +3142,30 @@ public class FoliosTemperature {
         return false;
     }
 
-    // ==================== 7. EFFECTS, REWARDS, WHISPERS & ITEMS ====================
+    // ==================== 6. EFFECTS, REWARDS, WHISPERS & ITEMS ====================
     public static final class TemperatureEffects {
         public static final ResourceKey<DamageType> HYPOTHERMIA_DAMAGE =
                 ResourceKey.create(Registries.DAMAGE_TYPE, ResourceLocation.fromNamespaceAndPath(MODID, "hypothermia"));
         public static final ResourceKey<DamageType> HYPERTHERMIA_DAMAGE =
                 ResourceKey.create(Registries.DAMAGE_TYPE, ResourceLocation.fromNamespaceAndPath(MODID, "hyperthermia"));
+        private static boolean loggedMissingDamageType = false;
 
         private static boolean inCombat(ServerPlayer player) {
             int hb = player.getLastHurtByMobTimestamp();
             int hm = player.getLastHurtMobTimestamp();
             return (hb > 0 && player.tickCount >= hb && player.tickCount - hb < 120)
                     || (hm > 0 && player.tickCount >= hm && player.tickCount - hm < 120);
+        }
+
+        private static DamageSource safeThermalDamageSource(ServerLevel level, ResourceKey<DamageType> key, boolean cold) {
+            Optional<Holder.Reference<DamageType>> opt = level.registryAccess()
+                    .registryOrThrow(Registries.DAMAGE_TYPE).getHolder(key);
+            if (opt.isPresent()) return new DamageSource(opt.get());
+            if (!loggedMissingDamageType) {
+                loggedMissingDamageType = true;
+                LOGGER.warn("Missing damage_type JSON {} — falling back to vanilla damage source.", key.location());
+            }
+            return cold ? level.damageSources().freeze() : level.damageSources().onFire();
         }
 
         public static void whisperVariant(ServerPlayer player, TemperatureData.PlayerTempData data,
@@ -3032,12 +3203,10 @@ public class FoliosTemperature {
         public static void applyEffects(ServerPlayer player, TemperatureData.PlayerTempData data) {
             boolean stuffyBlocked = TemperatureConfig.COMMON.enableStuffyPenalties.get() && data.indoorHeatBuildup > 0.80;
 
-            // Refreshed (+8% exact movement speed reward)
             boolean refreshedActive = TemperatureConfig.COMMON.enableComfortRewards.get()
                     && data.comfortType == 2 && data.comfortTicks > 0;
             updateRefreshedSpeedModifier(player, refreshedActive);
 
-            // Hearth / Cozy regen (paused when room is heavily stuffy until vented!)
             if ((data.comfortType == 1 || data.comfortType == 3 || data.comfortType == 4)
                     && data.comfortTicks > 0 && !stuffyBlocked && player.tickCount % 80 == 0) {
                 if (player.getHealth() < player.getMaxHealth() && player.getFoodData().getFoodLevel() >= 14) {
@@ -3045,7 +3214,6 @@ public class FoliosTemperature {
                 }
             }
 
-            // Comfort Streak ("Thriving") gentle hunger conservation
             if (data.comfortStreakActive && player.tickCount % 10 == 0) {
                 FoodData fd = player.getFoodData();
                 if (fd.getExhaustionLevel() > 0.0f) {
@@ -3085,9 +3253,8 @@ public class FoliosTemperature {
                 data.lastAlertTier = 0;
             }
 
-            // Graduated Cold Debuffs
             if (state.ordinal() <= TemperatureState.SHIVERING.ordinal() && !activelyWarming && !cozyHearth) {
-                double coldAdaptDamp = data.acclimation < -0.2 ? (1.0 + data.acclimation * 0.25) : 1.0; // up to 25% less drain
+                double coldAdaptDamp = data.acclimation < -0.2 ? (1.0 + data.acclimation * 0.25) : 1.0;
                 float exh = state.ordinal() <= TemperatureState.SEVERE_HYPOTHERMIA.ordinal() ? 0.014f : 0.010f;
                 player.causeFoodExhaustion((float) (exh * coldAdaptDamp));
             }
@@ -3099,12 +3266,11 @@ public class FoliosTemperature {
                 }
             }
 
-            // Graduated Heat Debuffs (heat-adapted players sweat slightly earlier & efficiently!)
             double sweatStart = data.acclimation > 0.35 ? 38.85 : 39.2;
             if (data.bodyTemp >= sweatStart && !activelyCooling) {
                 float exh = state.ordinal() >= TemperatureState.HEAT_EXHAUSTION.ordinal() ? 0.008f : 0.006f;
                 player.causeFoodExhaustion(exh);
-                TemperatureCompat.applyHeatThirstExhaustion(player, 0.014f);
+                TemperatureCompat.applyHeatThirstExhaustion(player, 0.010f);
             }
             if (state.ordinal() >= TemperatureState.HEAT_EXHAUSTION.ordinal() && player.tickCount % 20 == 0) {
                 int weakAmp = state == TemperatureState.CRITICAL_HYPERTHERMIA ? 1 : 0;
@@ -3117,15 +3283,14 @@ public class FoliosTemperature {
                 }
             }
 
-            // Periodic Critical Damage
             if (TemperatureConfig.COMMON.enablePeriodicDamage.get()
                     && (state == TemperatureState.CRITICAL_HYPOTHERMIA || state == TemperatureState.CRITICAL_HYPERTHERMIA)) {
                 data.damageTimer++;
                 if (data.damageTimer >= TemperatureConfig.COMMON.damageIntervalTicks.get()) {
                     data.damageTimer = 0;
                     if (state == TemperatureState.CRITICAL_HYPERTHERMIA && player.hasEffect(MobEffects.FIRE_RESISTANCE)) return;
-                    ResourceKey<DamageType> key = state == TemperatureState.CRITICAL_HYPOTHERMIA ? HYPOTHERMIA_DAMAGE : HYPERTHERMIA_DAMAGE;
-                    player.hurt(new DamageSource(level.registryAccess().registryOrThrow(Registries.DAMAGE_TYPE).getHolderOrThrow(key)),
+                    boolean cold = state == TemperatureState.CRITICAL_HYPOTHERMIA;
+                    player.hurt(safeThermalDamageSource(level, cold ? HYPOTHERMIA_DAMAGE : HYPERTHERMIA_DAMAGE, cold),
                             TemperatureConfig.COMMON.damageAmount.get().floatValue());
                 }
             } else {
@@ -3135,13 +3300,20 @@ public class FoliosTemperature {
 
         public static void handleItemConsumed(ServerPlayer player, ItemStack stack, TemperatureData.PlayerTempData data) {
             if (stack.isEmpty()) return;
-            String id = stack.getItem().getDescriptionId().toLowerCase(Locale.ROOT);
+            String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().toLowerCase(Locale.ROOT);
             List<String> t = tokenize(id);
             boolean gimmicks = TemperatureConfig.COMMON.enableFunGimmicks.get();
 
-            // Milk cures effects neutrally (only slight cooling if actually overheating)
+            // Milk clears spicy burn & alcohol vasodilation cleanly!
             if (stack.is(Items.MILK_BUCKET)) {
                 data.suppressThirstDrinkTicks = 40;
+                data.alcoholTicks = 0;
+                data.spicyPhase2Ticks = 0;
+                if (data.foodBuffKind == 4) {
+                    data.foodBuffKind = 0;
+                    data.foodBuffTicks = 0;
+                    data.foodBuffTemp = 0.0;
+                }
                 if (data.bodyTemp >= 38.6) {
                     data.setFoodBuff(2, -0.8, 400);
                     data.setScenarioMoment("Cool Milk", 60);
@@ -3153,7 +3325,7 @@ public class FoliosTemperature {
 
             if (tag == ItemTempTag.ALCOHOL && TemperatureConfig.COMMON.enableAlcoholEffects.get()) {
                 data.suppressThirstDrinkTicks = 40;
-                data.alcoholTicks = Math.max(data.alcoholTicks, 600); // 30s vasodilation
+                data.alcoholTicks = Math.max(data.alcoholTicks, 600);
                 data.setScenarioMoment("Warm Glow", 70);
                 whisper(player, data, "alcohol_false_warmth", 0xE8AE78, 900, false);
                 return;
@@ -3192,19 +3364,20 @@ public class FoliosTemperature {
                 return;
             }
 
-            // Hearty cooked meals
+            // Hearty cooked meals use separate mealTicks so eating steak NEVER deletes Cool Drink or Spicy!
             if (gimmicks && stack.has(DataComponents.FOOD) && hasAnyToken(t, "cooked", "steak", "roast", "roasted", "baked",
                     "burger", "pie", "pasta", "pizza", "quiche", "lasagna", "fried", "patty", "ham", "bacon", "sausage",
                     "kebab", "skewer", "cutlet", "bread", "rice", "roll", "feast", "salmon", "cod", "tuna", "crab", "shrimp")) {
-                data.setFoodBuff(3, 0.55, 500);
-                data.spicyPhase2Ticks = 0;
-                data.setScenarioMoment("Hearty Meal", 70);
+                data.mealTicks = Math.max(data.mealTicks, 500);
+                if (data.foodBuffTicks == 0) {
+                    data.setScenarioMoment("Hearty Meal", 70);
+                }
                 whisper(player, data, "hearty_meal", 0xE8C48C, 900, false);
             }
         }
     }
 
-    // ==================== 8. EVENTS ====================
+    // ==================== 7. EVENTS ====================
     public static final class TemperatureEvents {
         @SubscribeEvent
         public static void onPlayerTick(PlayerTickEvent.Post event) {
@@ -3214,6 +3387,7 @@ public class FoliosTemperature {
                 data.ratePerSec = 0.0;
                 data.wasInWater = false;
                 data.wasOnFire = false;
+                data.cachedBurningNow = false;
                 TemperatureEffects.updateRefreshedSpeedModifier(player, false);
                 if (player.tickCount % 20 == 0) TemperatureData.syncToClient(player, data);
                 return;
@@ -3224,10 +3398,7 @@ public class FoliosTemperature {
             int curComfort = data.comfortTicks > 0 ? data.comfortType : 0;
             int curFood = data.foodBuffTicks > 0 ? data.foodBuffKind : 0;
             int curShock = data.shockTicks > 0 ? data.shockSign : 0;
-            if (player.tickCount % 10 == 0
-                    || Math.abs(data.bodyTemp - data.lastSyncedTemp) >= 0.08
-                    || Math.abs(data.acclimation - data.lastSyncedAcclim) >= 0.05
-                    || !data.scenarioTag.equals(data.lastSyncedScenario)
+            boolean discreteChange = !data.scenarioTag.equals(data.lastSyncedScenario)
                     || !data.effectHintKey.equals(data.lastSyncedEffect)
                     || data.envBadgeId != data.lastSyncedEnvBadge
                     || curComfort != data.lastSyncedComfort
@@ -3238,7 +3409,19 @@ public class FoliosTemperature {
                     || (data.alcoholTicks > 0) != data.lastSyncedAlcohol
                     || data.cachedInRain != data.lastSyncedRain
                     || data.cachedInSnow != data.lastSyncedSnow
-                    || data.comfortStreakActive != data.lastSyncedStreak) {
+                    || data.comfortStreakActive != data.lastSyncedStreak
+                    || data.cachedBurningNow != data.lastSyncedBurning
+                    || data.cachedInHotSpring != data.lastSyncedHotSpring
+                    || data.cachedInSwim != data.lastSyncedInSwim
+                    || data.cachedHomeHearth != data.lastSyncedHomeHearth
+                    || data.cachedHuddleActive != data.lastSyncedHuddle
+                    || data.cachedFanSuctionVent != data.lastSyncedSuctionVent;
+
+            boolean continuousDue = player.tickCount - data.lastSyncTick >= 4
+                    && (Math.abs(data.bodyTemp - data.lastSyncedTemp) >= 0.08
+                    || Math.abs(data.acclimation - data.lastSyncedAcclim) >= 0.05);
+
+            if (discreteChange || continuousDue || player.tickCount % 10 == 0) {
                 TemperatureData.syncToClient(player, data);
             }
         }
@@ -3251,6 +3434,8 @@ public class FoliosTemperature {
             data.loginTicks = 0;
             data.lastSeasonBucket = 99;
             data.lastScanPos = null;
+            data.lastSyncTick = -100;
+            data.lastRescanTick = -100;
             if (!data.initialized) {
                 data.initialized = true;
                 data.graceTicks = TemperatureConfig.COMMON.gracePeriodSeconds.get() * 20;
@@ -3261,12 +3446,22 @@ public class FoliosTemperature {
         }
 
         @SubscribeEvent
+        public static void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+            if (event.getEntity() instanceof ServerPlayer player) {
+                TemperatureData.PENDING_DEATH_TIPS.remove(player.getUUID());
+            }
+        }
+
+        @SubscribeEvent
         public static void onPlayerDeath(LivingDeathEvent event) {
             if (!(event.getEntity() instanceof ServerPlayer player)) return;
-            TemperatureData.PlayerTempData data = TemperatureData.get(player);
-            if (event.getSource().is(TemperatureEffects.HYPOTHERMIA_DAMAGE)) data.pendingDeathTip = -1;
-            else if (event.getSource().is(TemperatureEffects.HYPERTHERMIA_DAMAGE)) data.pendingDeathTip = 1;
-            else data.pendingDeathTip = 0;
+            if (event.getSource().is(TemperatureEffects.HYPOTHERMIA_DAMAGE)) {
+                TemperatureData.PENDING_DEATH_TIPS.put(player.getUUID(), -1);
+            } else if (event.getSource().is(TemperatureEffects.HYPERTHERMIA_DAMAGE)) {
+                TemperatureData.PENDING_DEATH_TIPS.put(player.getUUID(), 1);
+            } else {
+                TemperatureData.PENDING_DEATH_TIPS.remove(player.getUUID());
+            }
         }
 
         @SubscribeEvent
@@ -3275,16 +3470,14 @@ public class FoliosTemperature {
             TemperatureData.PlayerTempData data = TemperatureData.get(player);
             TemperatureEffects.updateRefreshedSpeedModifier(player, false);
             if (!event.isEndConquered()) {
-                int tip = data.pendingDeathTip;
-                data.pendingDeathTip = 0;
+                Integer tip = TemperatureData.PENDING_DEATH_TIPS.remove(player.getUUID());
                 data.resetVolatileOnDeath();
-                if (TemperatureConfig.COMMON.enableDeathTips.get() && tip != 0) {
+                if (TemperatureConfig.COMMON.enableDeathTips.get() && tip != null && tip != 0) {
                     TemperatureData.sendWhisper(player,
                             tip < 0 ? "foliostemperature.tip.cold_death" : "foliostemperature.tip.hot_death",
                             tip < 0 ? 0xA8DCFF : 0xFFC080, true);
                 }
             } else {
-                // End exit portal preserves temperature & adaptation safely!
                 data.clearSpatialRuntime();
             }
             TemperatureData.syncToClient(player, data);
@@ -3302,265 +3495,4 @@ public class FoliosTemperature {
 
         @SubscribeEvent
         public static void onPlayerWakeUp(PlayerWakeUpEvent event) {
-            if (!(event.getEntity() instanceof ServerPlayer player)) return;
-            if (!event.wakeImmediately() && !event.updateLevel()) {
-                TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                data.bodyTemp += (TemperatureState.NEUTRAL_C - data.bodyTemp) * 0.25;
-                data.wetness *= 0.3;
-                if (TemperatureConfig.COMMON.enableFunGimmicks.get()) {
-                    if (data.shelterKind == ShelterKind.INDOORS || data.shelterKind == ShelterKind.CAVE) {
-                        boolean heated = data.cachedCampfireProx > 0.15 || data.cachedStoveProx > 0.15 || data.cachedFurnace;
-                        data.bedWarmthTicks = heated ? 700 : 500;
-                        data.setScenarioMoment("Bed Warmth", 90);
-                        TemperatureEffects.whisper(player, data, "bed_warmth", 0xF2D492, 600, false);
-                    } else {
-                        data.wetness = Math.max(data.wetness, 0.28);
-                        data.setScenarioMoment("Dewy Morning", 90);
-                        TemperatureEffects.whisper(player, data, "dewy_morning", 0xB8DCE8, 600, false);
-                    }
-                }
-                TemperatureData.syncToClient(player, data);
-            }
-        }
-
-        @SubscribeEvent
-        public static void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
-            if (event.getHand() != InteractionHand.MAIN_HAND) return;
-            if (!(event.getEntity() instanceof ServerPlayer player)) return;
-
-            Level level = event.getLevel();
-            BlockPos pos = event.getPos();
-            BlockState state = level.getBlockState(pos);
-            TemperatureData.PlayerTempData data = TemperatureData.get(player);
-
-            // Instant rescan whenever interacting with doors, trapdoors, gates, campfires, or furnaces!
-            Block b = state.getBlock();
-            if (state.is(BlockTags.DOORS) || state.is(BlockTags.TRAPDOORS) || state.is(BlockTags.FENCE_GATES)
-                    || b instanceof CampfireBlock || b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE
-                    || b == Blocks.SMOKER || b == Blocks.WATER_CAULDRON) {
-                data.lastScanPos = null;
-            }
-
-            if (!TemperatureConfig.COMMON.enableFunGimmicks.get()) return;
-            if (player.isCreative() || player.isSpectator()) return;
-            if (!state.is(Blocks.WATER_CAULDRON)) return;
-
-            // Allow emergency fire extinguish while holding tools/swords (yield to cauldron-using items)
-            ItemStack held = player.getMainHandItem();
-            if (!held.isEmpty()) {
-                Item hi = held.getItem();
-                if (hi instanceof BucketItem || hi instanceof PotionItem || hi == Items.GLASS_BOTTLE
-                        || hi instanceof DyeItem || hi instanceof BannerItem
-                        || (hi instanceof ArmorItem ai && ai.getMaterial().is(ArmorMaterials.LEATHER))) {
-                    return;
-                }
-                if (!player.isOnFire()) return;
-            }
-
-            boolean burning = player.isOnFire();
-            if (data.bodyTemp < 37.8 && !burning) return;
-
-            if (burning) player.clearFire();
-            data.bodyTemp = Math.max(37.0, data.bodyTemp - 0.55);
-            data.wetness = Math.max(data.wetness, 0.45);
-            data.setComfort(2, 440);
-            data.setScenarioMoment(burning ? "Extinguished!" : "Cool Rinse", 80);
-            if (level instanceof ServerLevel sl) {
-                if (TemperatureConfig.COMMON.enableParticles.get()) {
-                    sl.sendParticles(burning ? ParticleTypes.CLOUD : ParticleTypes.SPLASH,
-                            pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5, 8, 0.25, 0.15, 0.25, 0.05);
-                }
-                if (TemperatureConfig.COMMON.enableDangerSound.get()) {
-                    sl.playSound(null, pos, burning ? SoundEvents.FIRE_EXTINGUISH : SoundEvents.GENERIC_SPLASH,
-                            SoundSource.PLAYERS, 0.28f, 1.2f);
-                }
-            }
-            LayeredCauldronBlock.lowerFillLevel(state, level, pos);
-            TemperatureEffects.whisper(player, data, burning ? "extinguished_steam" : "cauldron_rinse", 0x6AD8EC, 400, false);
-            TemperatureData.syncToClient(player, data);
-            event.setCancellationResult(InteractionResult.SUCCESS);
-            event.setCanceled(true);
-        }
-
-        @SubscribeEvent
-        public static void onItemConsumed(LivingEntityUseItemEvent.Finish event) {
-            if (event.getEntity() instanceof ServerPlayer player) {
-                TemperatureEffects.handleItemConsumed(player, event.getItem(), TemperatureData.get(player));
-            }
-        }
-
-        @SubscribeEvent
-        public static void onProjectileImpact(ProjectileImpactEvent event) {
-            if (event.getProjectile() instanceof ThrownPotion potion && potion.level() instanceof ServerLevel level) {
-                PotionContents contents = potion.getItem().get(DataComponents.POTION_CONTENTS);
-                if (contents != null && contents.is(Potions.WATER)) {
-                    Vec3 hit = event.getRayTraceResult().getLocation();
-                    for (ServerPlayer player : level.getEntitiesOfClass(ServerPlayer.class, new AABB(hit, hit).inflate(3.5))) {
-                        if (player.isCreative() || player.isSpectator()) continue;
-                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                        data.wetness = Math.max(data.wetness, 0.75);
-                        data.postSwimTicks = 240;
-                        if (data.bodyTemp > 38.0) {
-                            data.setComfort(2, 420);
-                            data.setScenarioMoment("Water Splash", 70);
-                        }
-                        TemperatureEffects.whisper(player, data, "water_splash_cool", 0x6AD4F5, 600, false);
-                        TemperatureData.syncToClient(player, data);
-                    }
-                }
-            } else if (TemperatureConfig.COMMON.enableFunGimmicks.get()
-                    && event.getProjectile() instanceof Snowball snowball
-                    && snowball.level() instanceof ServerLevel level
-                    && event.getRayTraceResult() instanceof EntityHitResult ehr
-                    && ehr.getEntity() instanceof ServerPlayer hitPlayer
-                    && !hitPlayer.isCreative() && !hitPlayer.isSpectator()) {
-                TemperatureData.PlayerTempData data = TemperatureData.get(hitPlayer);
-                if (data.bodyTemp >= 37.3) {
-                    data.bodyTemp = Math.max(36.8, data.bodyTemp - 0.25);
-                    data.wetness = Math.min(1.0, data.wetness + 0.10);
-                    data.setScenarioMoment("Snowball Splash", 70);
-                    if (TemperatureConfig.COMMON.enableParticles
-        .get()) {
-                        level.sendParticles(ParticleTypes.SNOWFLAKE, hitPlayer.getX(), hitPlayer.getY() + 1.1, hitPlayer.getZ(), 5, 0.25, 0.25, 0.25, 0.02);
-                    }
-                    TemperatureEffects.whisper(hitPlayer, data, "snowball_friend", 0x9BE0FF, 500, false);
-                    TemperatureData.syncToClient(hitPlayer, data);
-                }
-            }
-        }
-
-        @SubscribeEvent
-        public static void onLivingHeal(LivingHealEvent event) {
-            if (!(event.getEntity() instanceof ServerPlayer player)) return;
-            if (!TemperatureConfig.COMMON.enablePunishments.get()) return;
-            if (event.getAmount() > 1.05f) return;
-            TemperatureData.PlayerTempData data = TemperatureData.get(player);
-            if (data.bodyTemp < 32.8 || data.bodyTemp >= 40.8) event.setAmount(event.getAmount() * 0.5f);
-        }
-    }
-
-    // ==================== 9. COMMANDS ====================
-    public static final class TemperatureCommands {
-        @SubscribeEvent
-        public static void onRegisterCommands(RegisterCommandsEvent event) {
-            event.getDispatcher().register(Commands.literal("temperature")
-                    .then(Commands.literal("get").executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                        TemperatureState state = TemperatureState.fromCelsius(data.bodyTemp);
-                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
-                                "Body: %.2f°C (%s) | Target: %.2f°C | Wet: %.0f%% | %s",
-                                data.bodyTemp, Component.translatable(state.getTranslationKey()).getString(),
-                                data.targetTemp, data.wetness * 100.0, data.scenarioTag)).withColor(state.getColorRgb()), false);
-                        return 1;
-                    }))
-                    .then(Commands.literal("status").executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                        TemperatureState state = TemperatureState.fromCelsius(data.bodyTemp);
-                        String acclimLabel = data.acclimation <= -0.25 ? String.format(Locale.US, "Cold-Hardy (%.0f%%)", -data.acclimation * 100.0)
-                                : (data.acclimation >= 0.25 ? String.format(Locale.US, "Heat-Hardy (%.0f%%)", data.acclimation * 100.0) : "Temperate");
-                        StringBuilder buffs = new StringBuilder();
-                        if (data.comfortType == 1 && data.comfortTicks > 0) buffs.append("Hearth ");
-                        if (data.comfortType == 2 && data.comfortTicks > 0) buffs.append("Refreshed(+8%Spd) ");
-                        if ((data.comfortType == 3 || data.comfortType == 4) && data.comfortTicks > 0) buffs.append("Cozy ");
-                        if (data.comfortStreakActive) buffs.append("Thriving ");
-                        if (data.bedWarmthTicks > 0) buffs.append("Rested ");
-                        if (data.freshAirTicks > 0) buffs.append("FreshAir ");
-                        if (data.shockTicks > 0) buffs.append(data.shockSign < 0 ? "ColdShock " : "HeatShock ");
-                        if (data.alcoholTicks > 0) buffs.append("Tipsy ");
-                        if (data.indoorHeatBuildup > 0.72) buffs.append("Stuffy ");
-                        if (data.foodBuffKind > 0 && data.foodBuffTicks > 0) buffs.append("FoodBuff ");
-                        String active = buffs.length() == 0 ? "None" : buffs.toString().trim();
-                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
-                                "[Folio's Temp] %.1f°C (%s) -> %.1f°C | %s [%s]\nAcclimation: %s | Armor Cold: +%.1f°C | Sun Heat: +%.1f°C | Nether Ward: -%.1f°C\nActive: %s",
-                                data.bodyTemp, Component.translatable(state.getTranslationKey()).getString(), data.targetTemp,
-                                data.scenarioTag, data.shelterKind.name(),
-                                acclimLabel, data.armorColdBonus, data.armorMetalSunHeat, data.armorNetherShield, active)), false);
-                        return 1;
-                    }))
-                    .then(Commands.literal("scenarios").executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                        StringBuilder buffs = new StringBuilder();
-                        if (data.comfortType == 1 && data.comfortTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.hearth_warmth").getString()).append(" ");
-                        if (data.comfortType == 2 && data.comfortTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.refreshed").getString()).append(" ");
-                        if ((data.comfortType == 3 || data.comfortType == 4) && data.comfortTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.rainy_hearth").getString()).append(" ");
-                        if (data.comfortStreakActive) buffs.append(Component.translatable("foliostemperature.buff.thriving").getString()).append(" ");
-                        if (data.bedWarmthTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.bed_warmth").getString()).append(" ");
-                        if (data.shockTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.shock").getString()).append(" ");
-                        if (player.hasEffect(MobEffects.FIRE_RESISTANCE)) buffs.append(Component.translatable("foliostemperature.buff.heat_shield").getString()).append(" ");
-                        if (player.hasEffect(MobEffects.CONDUIT_POWER)) buffs.append(Component.translatable("foliostemperature.buff.conduit").getString()).append(" ");
-                        if (data.indoorHeatBuildup > 0.55) buffs.append(Component.translatable("foliostemperature.buff.stuffy_air").getString()).append(" ");
-                        if (data.foodBuffKind > 0 && data.foodBuffTicks > 0) buffs.append(Component.translatable("foliostemperature.buff.food_buff").getString()).append(" ");
-                        String activeBuffs = buffs.length() == 0 ? "None" : buffs.toString().trim();
-                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
-                                "[Folio's Temp] %s (%s)\nRoom Air: %.1f°C (%+.1f) | Leak: %.0f%% | Vent: %.0f%% | Wind: %.2f\nBadges: %s",
-                                data.scenarioTag, data.shelterKind.name(), data.dbgRoomAir, data.roomTempOffset,
-                                data.cachedOpeningLeak * 100.0, data.cachedVentilation * 100.0,
-                                data.lastWindFactor, activeBuffs)), false);
-                        return 1;
-                    }))
-                    .then(Commands.literal("debug").executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                        ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
-                                "[Folio's Temp] Body: %.2f°C -> Target: %.2f°C (%+.3f°C/s) | %s [%s]\n"
-                                        + "Felt: %.1f°C | Biome: %.1f | Season: %+.1f | Time: %+.1f | Alt: %+.1f\n"
-                                        + "Shelter: %.0f%% | Room: %.1f°C | Leak: %+.1f°C (%.0f%%) | Vent: %.0f%% | Wind: %.2f\n"
-                                        + "Blocks: %+.1f°C | Fan: %+.1f°C | Wet: %.0f%% (%+.1f°C) | Act: %+.1f°C\n"
-                                        + "Armor: %+.1f°C | Acclim: %.2f (%+.1f°C) | Avg: %.1f°C | Shock: %ds | Grace: %ds",
-                                data.bodyTemp, data.targetTemp, data.ratePerSec, data.scenarioTag, data.shelterKind.name(),
-                                data.dbgAmbient, data.dbgBiome, data.dbgSeason, data.dbgTime, data.dbgAltitude,
-                                data.cachedShelter * 100.0, data.dbgRoomAir, data.dbgLeakPull, data.cachedOpeningLeak * 100.0,
-                                data.cachedVentilation * 100.0, data.lastWindFactor,
-                                data.dbgBlockNet, data.dbgFanEffect, data.wetness * 100.0, data.dbgWetnessEffect, data.dbgActivity,
-                                data.dbgArmorEffect, data.acclimation, data.dbgAcclimEffect, data.recentAmbientAvg,
-                                data.shockTicks / 20, Math.max(0, data.graceTicks) / 20)), false);
-                        return 1;
-                    }))
-                    .then(Commands.literal("set").requires(src -> src.hasPermission(2))
-                            .then(Commands.argument("celsius", DoubleArgumentType.doubleArg(25.0, 45.0)).executes(ctx -> {
-                                ServerPlayer player = ctx.getSource().getPlayerOrException();
-                                double val = DoubleArgumentType.getDouble(ctx, "celsius");
-                                TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                                data.bodyTemp = val;
-                                data.targetTemp = val;
-                                data.ratePerSec = 0.0;
-                                data.graceTicks = 0;
-                                data.damageTimer = 0;
-                                data.shockTicks = 0;
-                                data.shockSign = 0;
-                                data.lastAlertTier = val < 31.2 ? -1 : (val >= 40.8 ? 1 : 0);
-                                data.prevShivering = val < 35.0;
-                                data.prevSweating = val >= 39.2;
-                                TemperatureData.syncToClient(player, data);
-                                ctx.getSource().sendSuccess(() -> Component.literal(
-                                        String.format(Locale.US, "Set body temperature to %.1f°C", val)), true);
-                                return 1;
-                            })))
-                    .then(Commands.literal("adapt").requires(src -> src.hasPermission(2))
-                            .then(Commands.argument("value", DoubleArgumentType.doubleArg(-1.0, 1.0)).executes(ctx -> {
-                                ServerPlayer player = ctx.getSource().getPlayerOrException();
-                                double val = DoubleArgumentType.getDouble(ctx, "value");
-                                TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                                data.acclimation = val;
-                                TemperatureData.syncToClient(player, data);
-                                ctx.getSource().sendSuccess(() -> Component.literal(
-                                        String.format(Locale.US, "Set acclimatization to %.2f (-1 cold .. +1 heat)", val)), true);
-                                return 1;
-                            })))
-                    .then(Commands.literal("reset").requires(src -> src.hasPermission(2)).executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        TemperatureData.PlayerTempData data = TemperatureData.get(player);
-                        data.resetVolatileOnDeath();
-                        data.acclimation = 0.0;
-                        data.graceTicks = 0;
-                        TemperatureEffects.updateRefreshedSpeedModifier(player, false);
-                        TemperatureData.syncToClient(player, data);
-                        ctx.getSource().sendSuccess(() -> Component.literal("Reset body temperature & adaptation to neutral."), true);
-                        return 1;
-                    })));
-        }
-    }
-}
+            if (!(event.getEntity() instanceof ServerPlayer player)) return
