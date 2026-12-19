@@ -1,1 +1,6 @@
-{"exhaustion": 0.0, "message_id": "foliostemperature.hyperthermia", "scaling": "never"}
+{
+  "exhaustion": 0.0,
+  "message_id": "foliostemperature.hyperthermia",
+  "scaling": "never",
+  "effects": "burning"
+}
