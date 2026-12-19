@@ -267,7 +267,7 @@
   "foliostemperature.flavor.season_warmth": "Warmer seasonal air lingers outside.",
 
   "death.attack.foliostemperature.hypothermia": "%1$s froze to death",
-  "death.attack.foliostemperature.hyperthermia": "%1$s succumbed to heatstroke"
+  "death.attack.foliostemperature.hyperthermia": "%1$s succumbed to heatstroke",
   "foliostemperature.key.category": "Folio's Temperature",
   "foliostemperature.key.cycle_hud": "Cycle HUD Mode (Full / Minimal / Hidden)",
   "foliostemperature.hud_mode.full": "Temp HUD: Full",
