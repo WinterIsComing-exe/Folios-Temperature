@@ -47,6 +47,7 @@ import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.Iterator;
 import java.util.Locale;
@@ -58,20 +59,17 @@ import static com.foliostemperature.TemperatureCatalog.*;
 import static com.foliostemperature.TemperatureData.*;
 
 /**
- * Spatial scanner for Folio's Temperature (Protocol "10"):
- * - Unloaded-chunk guard (preserves saved room warmth on tick-1 login)
- * - Exact eyePos BFS origin & water depth (fixes crawl tunnels, slabs & 1-block horizontal swimming)
- * - Horizontal-water neighbor check (waterfalls/elevators never read as deep ocean dives)
- * - 4-neighbor biome blending (+-8 blocks) across borders for smooth air & water temperatures
- * - Preserved enclosure state inside indoor Sauna & campfire-heated pools (shallow pool flood-fill)
- * - Exact 3D DDA voxel raycast occlusion (full blocks 0.12, slabs 0.45, glass 0.38, water 0.55)
- * - Occluded distant lava/ice probe (skipped inside sealed rooms)
- * - Tinted glass blocks greenhouse light; snow blocks insulate like igloos
- * - 2-door cross-vent cabins stay INDOORS; open fenced gazebos stay OVERHANG
- * - Post-light cave re-evaluation (1 cobble bridge doesn't turn a cave into LARGE_HALL)
- * - Create Encased Fan blowing-only multi-ray combiner + warm Steam Mist
+ * High-precision spatial & physical scanner for Folio's Temperature:
+ * - Structural U-value (W/(m^2*K)), thermal capacitance C, stack height H & open vent area (m^2)
+ * - Roof solar absorptivity (cool pale roofs vs dark heat-absorbing roofs) & ground surface albedo
+ * - Stefan-Boltzmann T^4 solid-angle radiant flux (W/m^2) through exact 3D DDA voxel raycasts
+ * - Fluid current speed (m/s), eyePos ocean thermocline, horizontal waterfall guard & tight vents
+ * - 4-neighbor biome blending (+-8 blocks) & pool-preserving indoor Sauna BFS
  */
 public final class TemperatureRoomScanner {
+    private static final double STEFAN_BOLTZMANN = 5.670374419e-8;
+    private static final double REF_SKIN_K = 306.15; // 33.0 C reference for directional radiant sum
+
     private static final int MAX_BFS_AIR = 320;
     private static final int BFS_INTERVAL_TICKS = 40;
     private static final int MIN_BFS_INTERVAL_TICKS = 15;
@@ -117,6 +115,22 @@ public final class TemperatureRoomScanner {
         public boolean lastHitCap;
         public boolean lastSawDoorOrGlass;
 
+        // SI Physical Room & Surface Parameters
+        public double roomWallUA = 28.0;          // W/K aggregate envelope transmittance
+        public double roomThermalCapJ = 42000.0;  // effective room wall capacitance proxy
+        public double roomHeightM = 3.0;          // effective stack height in meters
+        public double ventAreaM2;                 // effective open vent area in m^2
+        public double highVentFrac;               // upper-zone vent fraction [0..1]
+        public double groundAlbedo = 0.22;        // surface solar reflectance [0.06..0.82]
+        public double roofSolarAbsorb = 0.55;     // roof solar absorptivity [0.28..0.88]
+        public double floorThermalK = 0.5;        // floor material conductivity W/(m*K)
+        public double waterFlowMs;                // fluid current speed m/s
+        public double radFluxWarmWm2;             // positive radiant flux on body (W/m^2)
+        public double radFluxColdWm2;             // ice radiative cooling sink (W/m^2)
+        public double radFluxSoulWm2;             // Soul endothermic sink (W/m^2)
+        public double radFluxLavaOccWm2;          // occluded conductive lava warmth (W/m^2)
+        public double burnerWattsReal;            // actual thermal power inside room (W)
+
         // Smooth 4-neighbor blended biome values
         public boolean hasBlendedBiome;
         public double blendedAmbientC = 19.0;
@@ -148,6 +162,12 @@ public final class TemperatureRoomScanner {
             lastCraftedRatio = 0.0;
             lastHitCap = false;
             lastSawDoorOrGlass = false;
+            roomWallUA = 28.0;
+            roomThermalCapJ = 42000.0;
+            roomHeightM = 3.0;
+            ventAreaM2 = 0.0;
+            highVentFrac = 0.0;
+            roofSolarAbsorb = 0.55;
         }
 
         public void resetTransientAll() {
@@ -158,6 +178,12 @@ public final class TemperatureRoomScanner {
             canyonWindFactor = 0.0;
             sunShadowStrength = 0.0;
             underwaterMagmaFloor = 0.0;
+            waterFlowMs = 0.0;
+            radFluxWarmWm2 = 0.0;
+            radFluxColdWm2 = 0.0;
+            radFluxSoulWm2 = 0.0;
+            radFluxLavaOccWm2 = 0.0;
+            burnerWattsReal = 0.0;
             steamFanMist = false;
             lavaBehindGlass = false;
             lavaBehindSolidWall = false;
@@ -202,9 +228,7 @@ public final class TemperatureRoomScanner {
         lastPruneNanos = now;
         Iterator<Map.Entry<UUID, RoomExtra>> it = EXTRA_CACHE.entrySet().iterator();
         while (it.hasNext()) {
-            if (now - it.next().getValue().lastTouchNanos > EXTRA_STALE_NANOS) {
-                it.remove();
-            }
+            if (now - it.next().getValue().lastTouchNanos > EXTRA_STALE_NANOS) it.remove();
         }
     }
 
@@ -224,6 +248,15 @@ public final class TemperatureRoomScanner {
         return bk == BK_FURNACE || b instanceof AbstractFurnaceBlock;
     }
 
+    /** Stefan-Boltzmann radiative flux in W/m^2 through solid-angle view factor & DDA occlusion. */
+    private static double stefanBoltzmannFlux(double srcKelvin, double effAreaM2, double dist, double occ, double plume) {
+        double t4Src = Math.pow(srcKelvin, 4.0);
+        double t4Ref = Math.pow(REF_SKIN_K, 4.0);
+        double rEff = Math.max(0.70, dist);
+        double viewFactor = Math.min(0.45, (effAreaM2 / (4.0 * Math.PI * rEff * rEff)));
+        return 0.97 * STEFAN_BOLTZMANN * (t4Src - t4Ref) * viewFactor * occ * plume;
+    }
+
     public static void scanIfDue(ServerPlayer player, ServerLevel level, BlockPos pos,
                                  boolean inRealWater, double realDispSpeed, PlayerTempData data) {
         pruneStaleExtrasIfDue();
@@ -231,8 +264,6 @@ public final class TemperatureRoomScanner {
         extra.lastTouchNanos = System.nanoTime();
 
         BlockPos eyePos = BlockPos.containing(player.getX(), player.getEyeY(), player.getZ());
-
-        // Guard against tick-1 login before chunks finish loading (prevents wiping saved room warmth!)
         if (!level.isLoaded(pos) || !level.isLoaded(eyePos) || !level.isLoaded(pos.below())) {
             return;
         }
@@ -266,10 +297,8 @@ public final class TemperatureRoomScanner {
         boolean isEnd = level.dimension() == Level.END;
         boolean hasSky = !ultraWarm && !isEnd && level.dimensionType().hasSkyLight();
 
-        // 0. Smooth 4-neighbor biome climate blend (+-8 blocks)
         updateBlendedBiome(level, pos, extra);
 
-        // Sky light & vertical depth below terrain surface
         if (hasSky) {
             data.cachedSkyLight = level.getBrightness(LightLayer.SKY, eyePos);
             int surfY = level.getHeight(Heightmap.Types.WORLD_SURFACE, eyePos.getX(), eyePos.getZ());
@@ -279,10 +308,8 @@ public final class TemperatureRoomScanner {
             data.cachedSurfaceYDiff = 0;
         }
 
-        // 1. Floor conduction & feet state first
         updateFloorAndFeetState(level, pos, inRealWater, data, extra);
 
-        // 2. Ocean depth, exact submersion fraction, aquifer & bubble jets
         if (inRealWater) {
             scanOceanDepthAndAquifer(player, level, pos, eyePos, hasSky, data, extra);
         } else {
@@ -290,12 +317,12 @@ public final class TemperatureRoomScanner {
             data.submersionFrac = 0.0;
             data.aquiferWater = false;
             data.hydroVentProx = 0.0;
+            extra.waterFlowMs = 0.0;
             extra.soulBubbleProx = 0.0;
             extra.reefCalmFactor = 0.0;
             extra.underwaterMagmaFloor = 0.0;
         }
 
-        // 3. Throttled BFS room simulation (fast-travel ice-boat safe!)
         int sinceBfs = player.tickCount - data.lastBfsTick;
         double moveDistSq = data.lastBfsPos == null ? Double.MAX_VALUE : pos.distSqr(data.lastBfsPos);
         double distThresholdSq = realDispSpeed > 0.35 ? 16.0 : 4.0;
@@ -318,19 +345,15 @@ public final class TemperatureRoomScanner {
             }
         }
 
-        // 4. Radiant heat/cold, wattage, smoke, chimneys & Sauna (using fresh enclosure!)
         updateNearbyBlocks(level, pos, eyePos, ultraWarm, data, extra);
 
-        // 5. Re-evaluate CAVE vs INDOORS / LARGE_HALL after live lights are known!
         if (needsBfs && !inRealWater && (data.shelterKind == ShelterKind.CAVE
                 || data.shelterKind == ShelterKind.INDOORS || data.shelterKind == ShelterKind.LARGE_HALL)) {
             refineCaveClassification(data, extra);
         }
 
-        // 6. Sun-elevation side shadow ray (skipped under solid roof, handled in TemperaturePhysics!)
         updateSunShadowRay(level, eyePos, hasSky, data, extra);
 
-        // 7. Dripstone & waterfall mist
         if (inRealWater) {
             data.cachedDripstoneCool = false;
             data.cachedWaterfallMist = false;
@@ -338,7 +361,6 @@ public final class TemperatureRoomScanner {
             updateMicroMist(level, pos, data);
         }
 
-        // 8. Create Encased Fan multi-ray combiner (blowing-only + steam mist)
         if (TemperatureCompat.isCreateEnabled()) {
             updateCreateFans(level, pos, data, extra);
         } else {
@@ -348,7 +370,6 @@ public final class TemperatureRoomScanner {
             extra.steamFanMist = false;
         }
 
-        // 9. Tight 5-block entity aura scan (room-aware indoors)
         scanNearbyEntities(player, level, pos, inRealWater, data, extra);
     }
 
@@ -383,7 +404,6 @@ public final class TemperatureRoomScanner {
             Biome nBiome = nh.value();
             BiomeClimate nClim = classifyBiome(level, m, nh, nPath, nBiome.getBaseTemperature(),
                     Mth.clamp(nBiome.getModifiedClimateSettings().downfall(), 0.0f, 1.0f));
-            // Do not blend underground special caves into surface meadows (or vice versa)
             if (nClim.specialCave() != cClim.specialCave()) continue;
             ambSum += nClim.baseAmbientC();
             humSum += nClim.humidityPct();
@@ -399,7 +419,62 @@ public final class TemperatureRoomScanner {
         extra.hasBlendedBiome = true;
     }
 
-    // ==================== FLOOR & FEET STATE ====================
+    // ==================== FLOOR CONDUCTIVITY & SURFACE ALBEDO ====================
+
+    private static double estimateGroundAlbedo(BlockState floor, BlockState feet) {
+        if (feet.is(Blocks.SNOW) || floor.is(Blocks.SNOW_BLOCK) || floor.is(Blocks.POWDER_SNOW)) return 0.78;
+        if (floor.is(Blocks.ICE) || floor.is(Blocks.PACKED_ICE) || floor.is(Blocks.BLUE_ICE)) return 0.58;
+        if (floor.is(Blocks.SAND) || floor.is(Blocks.SANDSTONE) || floor.is(Blocks.CUT_SANDSTONE)
+                || floor.is(Blocks.QUARTZ_BLOCK) || floor.is(Blocks.CALCITE)) return 0.40;
+        if (floor.is(Blocks.RED_SAND) || floor.is(Blocks.RED_SANDSTONE) || floor.is(BlockTags.TERRACOTTA)) return 0.30;
+        if (floor.is(Blocks.BASALT) || floor.is(Blocks.BLACKSTONE) || floor.is(Blocks.OBSIDIAN)
+                || floor.is(Blocks.DEEPSLATE) || floor.is(Blocks.MUD)) return 0.08;
+        return 0.20;
+    }
+
+    private static double estimateFloorConductivity(BlockState floor, BlockState feet) {
+        if (isInsulatingFloor(feet) || isInsulatingFloor(floor)) return 0.14;
+        Block fb = floor.getBlock();
+        if (isMetalFloorBlock(floor)) return 4.2;
+        if (fb == Blocks.BLUE_ICE || fb == Blocks.PACKED_ICE || fb == Blocks.ICE) return 2.2;
+        if (fb == Blocks.MAGMA_BLOCK) return 2.6;
+        if (floor.is(BlockTags.BASE_STONE_OVERWORLD) || floor.is(BlockTags.STONE_BRICKS)
+                || fb == Blocks.COBBLESTONE || fb == Blocks.DEEPSLATE) return 1.5;
+        if (fb == Blocks.MUD) return 1.1;
+        return 0.45;
+    }
+
+    private static double estimateRoofSolarAbsorptivity(BlockState s) {
+        if (isTintedGlass(s)) return 0.30;
+        if (isGlassBlock(s)) return 0.12;
+        String p = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath().toLowerCase(Locale.ROOT);
+        if (p.contains("white") || p.contains("snow") || p.contains("quartz") || p.contains("calcite")
+                || p.contains("birch") || p.contains("pale") || p.contains("sandstone") || p.contains("diorite")) {
+            return 0.28; // Pale cool roof!
+        }
+        if (p.contains("black") || p.contains("deepslate") || p.contains("obsidian") || p.contains("basalt")
+                || p.contains("dark_oak") || p.contains("nether_brick") || p.contains("coal")) {
+            return 0.86; // Dark heat-absorbing roof!
+        }
+        return 0.55;
+    }
+
+    private static double estimateBlockUValue(BlockState s) {
+        if (isHighInsulationWall(s)) return 0.45;
+        if (isMetalWall(s)) return 7.50;
+        if (isGlassBlock(s)) return 4.80;
+        if (isColdBleedWall(s)) return 3.20;
+        if (isThermalMassWall(s)) return 1.65;
+        return 1.15;
+    }
+
+    private static double estimateBlockHeatCap(BlockState s) {
+        if (isThermalMassWall(s)) return 2600.0;
+        if (isMetalWall(s)) return 1800.0;
+        if (isHighInsulationWall(s)) return 450.0;
+        if (isGlassBlock(s)) return 300.0;
+        return 900.0;
+    }
 
     private static void updateFloorAndFeetState(ServerLevel level, BlockPos pos, boolean inWater,
                                                 PlayerTempData data, RoomExtra extra) {
@@ -408,6 +483,8 @@ public final class TemperatureRoomScanner {
 
         boolean enableFloor = TemperatureConfig.COMMON.enableFloorConduction.get();
         data.cachedFloorConduction = enableFloor ? classifyFloorConduction(floor, feet) : 0.0;
+        extra.floorThermalK = enableFloor ? estimateFloorConductivity(floor, feet) : 0.2;
+        extra.groundAlbedo = estimateGroundAlbedo(floor, feet);
         data.cachedOnMetalFloor = enableFloor && isMetalFloorBlock(floor);
         data.cachedOnSunBakedFloor = enableFloor && isSunBakedFloorBlock(floor);
         data.cachedOnMagma = floor.is(Blocks.MAGMA_BLOCK);
@@ -456,30 +533,31 @@ public final class TemperatureRoomScanner {
         return 0.0;
     }
 
-    // ==================== OCEAN DEPTH, SUBMERSION, AQUIFER & VENTS ====================
+    // ==================== OCEAN DEPTH, FLUID FLOW, AQUIFER & VENTS ====================
 
     private static void scanOceanDepthAndAquifer(ServerPlayer player, ServerLevel level, BlockPos pos,
                                                  BlockPos eyePos, boolean hasSky,
                                                  PlayerTempData data, RoomExtra extra) {
-        // Continuous submersion fraction using exact fluid height & eye immersion
         boolean eyeSubmerged = player.isEyeInFluid(FluidTags.WATER);
+        FluidState feetFluid = level.getFluidState(pos);
+        FluidState torsoFluid = level.getFluidState(pos.above());
         double subFrac;
         if (eyeSubmerged) {
             subFrac = 1.0;
+        } else if (torsoFluid.is(FluidTags.WATER)) {
+            subFrac = Mth.clamp(0.65 + torsoFluid.getOwnHeight() * 0.25, 0.65, 0.90);
+        } else if (feetFluid.is(FluidTags.WATER)) {
+            subFrac = Mth.clamp(0.15 + feetFluid.getOwnHeight() * 0.45, 0.15, 0.60);
         } else {
-            FluidState feetFluid = level.getFluidState(pos);
-            FluidState torsoFluid = level.getFluidState(pos.above());
-            if (torsoFluid.is(FluidTags.WATER)) {
-                subFrac = Mth.clamp(0.65 + torsoFluid.getOwnHeight() * 0.25, 0.65, 0.90);
-            } else if (feetFluid.is(FluidTags.WATER)) {
-                subFrac = Mth.clamp(0.15 + feetFluid.getOwnHeight() * 0.45, 0.15, 0.60);
-            } else {
-                subFrac = 0.20;
-            }
+            subFrac = 0.20;
         }
         data.submersionFrac = subFrac;
 
-        // Horizontal water neighbor check prevents 1-block waterfalls / water elevators from reading as deep ocean!
+        // Real fluid flow velocity (m/s) for forced Nusselt convection in rivers/waterfalls
+        Vec3 flowVec = eyeSubmerged ? level.getFluidState(eyePos).getFlow(level, eyePos)
+                : (torsoFluid.is(FluidTags.WATER) ? torsoFluid.getFlow(level, pos.above()) : feetFluid.getFlow(level, pos));
+        extra.waterFlowMs = Mth.clamp(flowVec.length() * 1.6, 0.0, 2.2);
+
         BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
         int horizWater = 0;
         for (int[] d : WALL_DIRS_4) {
@@ -510,7 +588,6 @@ public final class TemperatureRoomScanner {
         }
         data.waterDepth = depth;
 
-        // Aquifer check: never freeze special caves (lush/thermal) or hot springs, and require dark skyLight <= 1!
         BiomeClimate cClim = extra.centerClimate;
         boolean allowAquifer = hasSky && (cClim == null || (!cClim.specialCave() && !cClim.hotSprings()));
         boolean aquifer = false;
@@ -541,11 +618,9 @@ public final class TemperatureRoomScanner {
         }
         data.aquiferWater = aquifer;
 
-        // Tight hydrothermal magma vent plume (dx,dz <= 1, dy = -4..0) & Soul Sand cool bubble jets
         double vent = 0.0;
         double soulJet = 0.0;
         int calmPlants = 0;
-
         for (int dx = -2; dx <= 2; dx++) {
             for (int dz = -2; dz <= 2; dz++) {
                 for (int dy = -4; dy <= 1; dy++) {
@@ -558,8 +633,7 @@ public final class TemperatureRoomScanner {
                     if (inPlume && s.is(Blocks.MAGMA_BLOCK)) {
                         vent = Math.max(vent, Mth.clamp(1.0 - d / 4.2, 0.25, 1.0));
                     } else if (inPlume && s.is(Blocks.BUBBLE_COLUMN) && s.hasProperty(BubbleColumnBlock.DRAG_DOWN)) {
-                        boolean dragDown = s.getValue(BubbleColumnBlock.DRAG_DOWN);
-                        if (dragDown) {
+                        if (s.getValue(BubbleColumnBlock.DRAG_DOWN)) {
                             vent = Math.max(vent, Mth.clamp(0.90 - d * 0.14, 0.35, 0.90));
                         } else {
                             soulJet = Math.max(soulJet, Mth.clamp(0.90 - d * 0.14, 0.30, 0.90));
@@ -576,7 +650,7 @@ public final class TemperatureRoomScanner {
         extra.reefCalmFactor = Mth.clamp(calmPlants / 10.0, 0.0, 1.0);
     }
 
-    // ==================== BLOCK CLASSIFICATION HELPERS ====================
+    // ==================== BLOCK HELPERS ====================
 
     private static boolean isIgnoreOverhead(BlockState s) {
         return s.isAir() || s.is(BlockTags.FLOWERS) || s.is(BlockTags.SAPLINGS)
@@ -652,7 +726,6 @@ public final class TemperatureRoomScanner {
         return s.blocksMotion() || isGlassBlock(s);
     }
 
-    /** Utility props count toward volume without leaking BFS (waterlogged structural blocks excluded!). */
     private static boolean isVolumeOnlyInteriorProp(BlockState s) {
         Block b = s.getBlock();
         if (s.is(BlockTags.BEDS) || s.is(BlockTags.ANVIL) || s.is(BlockTags.SHULKER_BOXES)
@@ -714,7 +787,6 @@ public final class TemperatureRoomScanner {
                 || b == Blocks.AMETHYST_BLOCK || b == Blocks.BUDDING_AMETHYST;
     }
 
-    /** Packed snow insulates like an igloo wall! */
     private static boolean isHighInsulationWall(BlockState s) {
         if (s.is(BlockTags.WOOL) || s.is(BlockTags.WOOL_CARPETS) || s.is(BlockTags.PLANKS)
                 || s.is(BlockTags.LOGS) || s.is(BlockTags.WOODEN_SLABS) || s.is(Blocks.HAY_BLOCK)
@@ -737,13 +809,10 @@ public final class TemperatureRoomScanner {
     private static boolean isMetalWall(BlockState s) {
         Block b = s.getBlock();
         if (b == Blocks.IRON_BLOCK || b == Blocks.RAW_IRON_BLOCK || b == Blocks.GOLD_BLOCK
-                || b == Blocks.RAW_GOLD_BLOCK || b == Blocks.NETHERITE_BLOCK) {
-            return true;
-        }
+                || b == Blocks.RAW_GOLD_BLOCK || b == Blocks.NETHERITE_BLOCK) return true;
         return isSolidCopperBlock(b);
     }
 
-    /** Only ice/powder snow bleed cold; packed snow insulates. */
     private static boolean isColdBleedWall(BlockState s) {
         Block b = s.getBlock();
         return b == Blocks.ICE || b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE
@@ -828,23 +897,17 @@ public final class TemperatureRoomScanner {
         data.cachedDistantIceProx = iceProx;
     }
 
-    // ==================== BFS ROOM SIMULATOR (POOL & CRAWL SAFE!) ====================
+    // ==================== BFS ROOM SIMULATOR (SI WALL U-VALUE, C_ROOM, STACK H) ====================
 
     private static void updateRoomAndShelter(ServerLevel level, BlockPos pos, BlockPos eyePos,
                                              boolean inRealWater, boolean hasSky,
                                              PlayerTempData data, RoomExtra extra) {
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
-        // Fast overhead check first so open-ocean diving skips BFS completely
-        int roofHits = 0;
-        int leafHits = 0;
-        int glassRoofHits = 0;
-        int tintedRoofHits = 0;
-        int roofVentHits = 0;
-        int roofPartialHits = 0;
-        int craftedOverhead = 0;
-        int naturalOverhead = 0;
-        int metalOverhead = 0;
+        int roofHits = 0, leafHits = 0, glassRoofHits = 0, tintedRoofHits = 0;
+        int roofVentHits = 0, roofPartialHits = 0, craftedOverhead = 0, naturalOverhead = 0, metalOverhead = 0;
+        double roofAbsorbSum = 0.0;
+        int ceilingSum = 0, ceilingCount = 0;
 
         for (int dx = -1; dx <= 1; dx++) {
             for (int dz = -1; dz <= 1; dz++) {
@@ -864,6 +927,9 @@ public final class TemperatureRoomScanner {
                     }
                     if (isSolidWallBlock(s)) {
                         roofHits++;
+                        ceilingSum += dy + 1;
+                        ceilingCount++;
+                        roofAbsorbSum += estimateRoofSolarAbsorptivity(s);
                         if (isTintedGlass(s)) tintedRoofHits++;
                         else if (isGlassBlock(s)) glassRoofHits++;
                         if (isPartialSolid(s)) roofPartialHits++;
@@ -888,8 +954,9 @@ public final class TemperatureRoomScanner {
         data.cachedHasRoof = roofHits >= 5 || tallUnderground;
         data.cachedGlassRoof = Mth.clamp(glassRoofHits / 5.0, 0.0, 1.0);
         data.cachedTintedGlassRoof = Mth.clamp(tintedRoofHits / 5.0, 0.0, 1.0);
+        extra.roofSolarAbsorb = ceilingCount > 0 ? (roofAbsorbSum / ceilingCount) : 0.55;
+        double estRoofHeight = ceilingCount > 0 ? (ceilingSum / (double) ceilingCount) : 3.0;
 
-        // Open ocean/river skip: no indoor enclosure to scan!
         if (inRealWater && !data.cachedHasRoof) {
             extra.resetRoomSets();
             extra.canyonWindFactor = 0.0;
@@ -911,7 +978,6 @@ public final class TemperatureRoomScanner {
             return;
         }
 
-        // Shifting directional wind + windbreak + canyon funneling
         int windDirIdx = (int) Math.floorMod(level.getDayTime() / 12000L, 4L);
         data.cachedWindDirIdx = windDirIdx;
         double windbreak = 0.0;
@@ -956,7 +1022,6 @@ public final class TemperatureRoomScanner {
         }
         data.cachedOpenSides = 1.0 - (wallHits / 8.0) * 0.85;
 
-        // Truly outdoors
         if (!data.cachedHasRoof) {
             extra.resetRoomSets();
             data.shelterKind = leafHits >= 3 ? ShelterKind.TREE_SHADE
@@ -977,7 +1042,6 @@ public final class TemperatureRoomScanner {
             return;
         }
 
-        // Horizontal-first 3D BFS (shallow indoor water up to 2 blocks below eyePos flood-fills cleanly!)
         LongOpenHashSet visited = new LongOpenHashSet(MAX_BFS_AIR + 64);
         LongOpenHashSet roomAir = new LongOpenHashSet(MAX_BFS_AIR + 16);
         LongOpenHashSet roomBorders = new LongOpenHashSet(256);
@@ -988,33 +1052,17 @@ public final class TemperatureRoomScanner {
         roomAir.add(startKey);
         queue.enqueue(startKey);
 
-        int volume = 0;
-        int skyLeaks = 0;
-        int lowVents = 0;
-        int highVents = 0;
-        int ventMask = 0;
-        int wallFaces = 0;
-        int craftedWalls = craftedOverhead;
-        int naturalWalls = naturalOverhead;
-        int insulWalls = 0;
-        int massWalls = 0;
-        int metalWalls = metalOverhead;
-        int glassWalls = glassRoofHits + tintedRoofHits;
-        int coldWalls = 0;
-        int partialWalls = roofPartialHits;
-        boolean sawOpenDoor = false;
-        boolean sawDoorOrGlass = (glassRoofHits + tintedRoofHits) > 0;
-        boolean hitCap = false;
-        int escapeMask = 0;
-        int fenceEscapeMask = 0;
+        int volume = 0, skyLeaks = 0, lowVents = 0, highVents = 0, ventMask = 0, wallFaces = 0;
+        int craftedWalls = craftedOverhead, naturalWalls = naturalOverhead;
+        int insulWalls = 0, massWalls = 0, metalWalls = metalOverhead;
+        int glassWalls = glassRoofHits + tintedRoofHits, coldWalls = 0, partialWalls = roofPartialHits;
+        int minY = eyePos.getY(), maxY = eyePos.getY();
+        double uaSum = 0.0, heatCapSum = 0.0;
+        boolean sawOpenDoor = false, sawDoorOrGlass = (glassRoofHits + tintedRoofHits) > 0, hitCap = false;
+        int escapeMask = 0, fenceEscapeMask = 0;
+        double bleedWarm = 0.0, bleedCold = 0.0, bleedSoul = 0.0;
 
-        double bleedWarm = 0.0;
-        double bleedCold = 0.0;
-        double bleedSoul = 0.0;
-
-        int originX = eyePos.getX();
-        int originY = eyePos.getY();
-        int originZ = eyePos.getZ();
+        int originX = eyePos.getX(), originY = eyePos.getY(), originZ = eyePos.getZ();
         BlockPos.MutableBlockPos beyond = new BlockPos.MutableBlockPos();
 
         while (!queue.isEmpty()) {
@@ -1023,6 +1071,8 @@ public final class TemperatureRoomScanner {
             int cy = BlockPos.getY(curr);
             int cz = BlockPos.getZ(curr);
             volume++;
+            minY = Math.min(minY, cy);
+            maxY = Math.max(maxY, cy);
 
             if (volume >= MAX_BFS_AIR) {
                 hitCap = true;
@@ -1054,7 +1104,6 @@ public final class TemperatureRoomScanner {
 
                 BlockState ns = level.getBlockState(cursor);
 
-                // Shallow indoor pool water (up to 2 blocks deep) passes BFS so Sauna pools enclose cleanly!
                 if (ns.is(Blocks.WATER) && ny >= originY - 2 && ny <= originY + 1) {
                     visited.add(nKey);
                     roomAir.add(nKey);
@@ -1062,7 +1111,6 @@ public final class TemperatureRoomScanner {
                     continue;
                 }
 
-                // Permeable grilles (fences/bars/copper grates) count as exterior vents & gazebo escapes
                 if (isPermeableGrille(ns)) {
                     visited.add(nKey);
                     roomBorders.add(nKey);
@@ -1081,9 +1129,7 @@ public final class TemperatureRoomScanner {
                         if (ny > originY) highVents++;
                         else lowVents++;
                         ventMask |= horizBit(nx - originX, nz - originZ);
-                        if (dir.getAxis().isHorizontal()) {
-                            fenceEscapeMask |= horizBit(nx - originX, nz - originZ);
-                        }
+                        if (dir.getAxis().isHorizontal()) fenceEscapeMask |= horizBit(nx - originX, nz - originZ);
                         if (hasSky && level.canSeeSky(beyond)) {
                             skyLeaks++;
                             escapeMask |= horizBit(nx - originX, nz - originZ);
@@ -1092,7 +1138,6 @@ public final class TemperatureRoomScanner {
                     continue;
                 }
 
-                // Open doors/trapdoors/fence gates: real exterior leak + adjacent-room bleed probe
                 if (isOpenThreshold(ns)) {
                     visited.add(nKey);
                     roomBorders.add(nKey);
@@ -1115,9 +1160,7 @@ public final class TemperatureRoomScanner {
                             if (bs.isAir()) continue;
                             byte mbk = classifyBlock(bs.getBlock(), bs);
                             if (isSoulBlockSafe(bs.getBlock(), mbk)) {
-                                if (mbk != BK_SOUL_CAMPFIRE || isLitCampfire(bs)) {
-                                    bleedSoul = Math.max(bleedSoul, 2.2 / step);
-                                }
+                                if (mbk != BK_SOUL_CAMPFIRE || isLitCampfire(bs)) bleedSoul = Math.max(bleedSoul, 2.2 / step);
                             } else if (isLitHeatBlock(bs)) {
                                 double str = (mbk == BK_LAVA || mbk == BK_LAVA_CAULDRON) ? 4.2 : (mbk == BK_CAMPFIRE ? 3.2 : 2.2);
                                 bleedWarm = Math.max(bleedWarm, str / step);
@@ -1131,7 +1174,6 @@ public final class TemperatureRoomScanner {
                     continue;
                 }
 
-                // Interior utility props add volume without leaking BFS through walls
                 if (isVolumeOnlyInteriorProp(ns)) {
                     visited.add(nKey);
                     roomBorders.add(nKey);
@@ -1152,9 +1194,9 @@ public final class TemperatureRoomScanner {
                     visited.add(nKey);
                     roomBorders.add(nKey);
                     wallFaces++;
-                    if (ns.is(BlockTags.DOORS) || ns.is(BlockTags.TRAPDOORS) || isGlassBlock(ns)) {
-                        sawDoorOrGlass = true;
-                    }
+                    uaSum += estimateBlockUValue(ns);
+                    heatCapSum += estimateBlockHeatCap(ns);
+                    if (ns.is(BlockTags.DOORS) || ns.is(BlockTags.TRAPDOORS) || isGlassBlock(ns)) sawDoorOrGlass = true;
                     if (isGlassBlock(ns)) glassWalls++;
                     if (isPartialSolid(ns)) partialWalls++;
                     if (isCraftedBlock(ns)) craftedWalls++;
@@ -1184,26 +1226,18 @@ public final class TemperatureRoomScanner {
         double totalMat = craftedWalls + naturalWalls;
         double naturalRatio = totalMat == 0 ? 0.0 : naturalWalls / totalMat;
         double craftedRatio = totalMat == 0 ? 0.0 : craftedWalls / totalMat;
-
         extra.lastNaturalRatio = naturalRatio;
         extra.lastCraftedRatio = craftedRatio;
         extra.lastHitCap = hitCap;
         extra.lastSawDoorOrGlass = sawDoorOrGlass;
 
-        // Open fenced gazebos (3+ open fence sides) stay OVERHANG, while 2-door cross-vent cabins stay INDOORS!
         boolean isNaturalCave = naturalRatio >= 0.78 && craftedRatio <= 0.15 && !sawDoorOrGlass;
         ShelterKind kind;
-        if (tallUnderground && isNaturalCave) {
-            kind = ShelterKind.CAVE;
-        } else if (fenceEscapeSides >= 3 || (hitCap && escapeSides >= 2 && !isNaturalCave)) {
-            kind = ShelterKind.OVERHANG;
-        } else if (hitCap) {
-            kind = isNaturalCave ? ShelterKind.CAVE : ShelterKind.LARGE_HALL;
-        } else if (isNaturalCave && !data.cachedTorch && !data.cachedCandle) {
-            kind = ShelterKind.CAVE;
-        } else {
-            kind = ShelterKind.INDOORS;
-        }
+        if (tallUnderground && isNaturalCave) kind = ShelterKind.CAVE;
+        else if (fenceEscapeSides >= 3 || (hitCap && escapeSides >= 2 && !isNaturalCave)) kind = ShelterKind.OVERHANG;
+        else if (hitCap) kind = isNaturalCave ? ShelterKind.CAVE : ShelterKind.LARGE_HALL;
+        else if (isNaturalCave && !data.cachedTorch && !data.cachedCandle) kind = ShelterKind.CAVE;
+        else kind = ShelterKind.INDOORS;
 
         data.shelterKind = kind;
         data.cachedEnclosedForPool = (kind == ShelterKind.INDOORS || kind == ShelterKind.LARGE_HALL || kind == ShelterKind.CAVE);
@@ -1212,12 +1246,15 @@ public final class TemperatureRoomScanner {
         data.cachedColdWallBleed = Mth.clamp(coldWalls / safeFaces, 0.0, 1.0);
         extra.metalWallRatio = Mth.clamp(metalWalls / safeFaces, 0.0, 1.0);
 
-        double insulRaw = 0.52
-                + (insulWalls / safeFaces) * 0.44
-                + (massWalls / safeFaces) * 0.18
-                - data.cachedGlassWallRatio * 0.28
-                - extra.metalWallRatio * 0.26
-                - data.cachedColdWallBleed * 0.22;
+        // SI room physical properties
+        extra.roomHeightM = Mth.clamp(Math.max(estRoofHeight, (maxY - minY + 1)), 2.0, 14.0);
+        extra.roomWallUA = Math.max(8.0, uaSum + partialWalls * 1.4);
+        extra.roomThermalCapJ = Math.max(12000.0, heatCapSum + volume * 1200.0);
+        extra.ventAreaM2 = Math.max(0.0, lowVents * 0.45 + (highVents + roofVentHits) * 0.55 + skyLeaks * 0.65);
+        extra.highVentFrac = totalVents == 0 ? 0.0 : Mth.clamp((highVents + roofVentHits + skyLeaks) / (double) Math.max(1, totalVents), 0.0, 1.0);
+
+        double insulRaw = 0.52 + (insulWalls / safeFaces) * 0.44 + (massWalls / safeFaces) * 0.18
+                - data.cachedGlassWallRatio * 0.28 - extra.metalWallRatio * 0.26 - data.cachedColdWallBleed * 0.22;
         data.cachedInsulationFactor = Mth.clamp(insulRaw, 0.22, 1.05);
 
         boolean crossVent = ((ventMask & 0b0011) == 0b0011) || ((ventMask & 0b1100) == 0b1100);
@@ -1256,17 +1293,13 @@ public final class TemperatureRoomScanner {
         }
     }
 
-    /** Re-evaluates Cave vs Indoors after updateNearbyBlocks refreshes live light flags. */
     private static void refineCaveClassification(PlayerTempData data, RoomExtra extra) {
         if (extra.lastHitCap) return;
         boolean isNaturalCave = extra.lastNaturalRatio >= 0.78 && extra.lastCraftedRatio <= 0.15 && !extra.lastSawDoorOrGlass;
         boolean hasPlacedLights = data.cachedTorch || data.cachedCandle || data.cachedCampfireProx > 0.1
                 || data.cachedFurnace || data.cachedSmoker || data.cachedStoveProx > 0.1;
-        if (isNaturalCave && !hasPlacedLights) {
-            data.shelterKind = ShelterKind.CAVE;
-        } else if (data.shelterKind == ShelterKind.CAVE && (!isNaturalCave || hasPlacedLights)) {
-            data.shelterKind = ShelterKind.INDOORS;
-        }
+        if (isNaturalCave && !hasPlacedLights) data.shelterKind = ShelterKind.CAVE;
+        else if (data.shelterKind == ShelterKind.CAVE && (!isNaturalCave || hasPlacedLights)) data.shelterKind = ShelterKind.INDOORS;
     }
 
     private static int horizBit(int dx, int dz) {
@@ -1274,7 +1307,7 @@ public final class TemperatureRoomScanner {
         return dz >= 0 ? 0b0100 : 0b1000;
     }
 
-    // ==================== EXACT 3D DDA VOXEL RAYCAST OCCLUSION ====================
+    // ==================== 3D DDA VOXEL RAYCAST OCCLUSION ====================
 
     private static void occlusionFactor(ServerLevel level, BlockPos pos, int bx, int by, int bz,
                                         double dist, OcclusionResult out) {
@@ -1286,16 +1319,12 @@ public final class TemperatureRoomScanner {
         }
         double torso = marchDdaRay(level, pos.getX() + 0.5, pos.getY() + 0.85, pos.getZ() + 0.5,
                 bx + 0.5, by + 0.5, bz + 0.5, bx, by, bz, out, 14);
-        boolean glassT = out.hitGlass;
-        boolean solidT = out.hitSolidWall;
+        boolean glassT = out.hitGlass, solidT = out.hitSolidWall;
         double eye = marchDdaRay(level, pos.getX() + 0.5, pos.getY() + 1.45, pos.getZ() + 0.5,
                 bx + 0.5, by + 0.5, bz + 0.5, bx, by, bz, out, 14);
-        boolean glassE = out.hitGlass;
-        boolean solidE = out.hitSolidWall;
-
         out.factor = Math.max(torso, eye);
-        out.hitGlass = (torso >= eye) ? glassT : glassE;
-        out.hitSolidWall = (torso >= eye) ? solidT : solidE;
+        out.hitGlass = (torso >= eye) ? glassT : out.hitGlass;
+        out.hitSolidWall = (torso >= eye) ? solidT : out.hitSolidWall;
     }
 
     private static double marchDdaRay(ServerLevel level, double ox, double oy, double oz,
@@ -1347,7 +1376,6 @@ public final class TemperatureRoomScanner {
             } else if (s.getFluidState().is(FluidTags.WATER)) {
                 mult *= 0.55;
             } else if (s.blocksMotion()) {
-                // Full solid blocks block 88% of radiant heat (2 blocks ~1.4%) — fixes Nether cobble bridges!
                 mult *= 0.12;
                 out.hitSolidWall = true;
             }
@@ -1356,7 +1384,7 @@ public final class TemperatureRoomScanner {
         return mult;
     }
 
-    // ==================== LIT HEAT CHECKS & CHIMNEYS ====================
+    // ==================== CHIMNEYS & LIT HEAT ====================
 
     private static boolean isLitCampfire(BlockState s) {
         return s.getBlock() instanceof CampfireBlock
@@ -1364,12 +1392,10 @@ public final class TemperatureRoomScanner {
                 && (!s.hasProperty(CampfireBlock.WATERLOGGED) || !s.getValue(CampfireBlock.WATERLOGGED));
     }
 
-    /** Requires >= 2 open sky-visible side exits for rain-capped chimneys (no 1-window stair false positive!). */
     private static boolean hasOpenChimneyFlue(ServerLevel level, BlockPos firePos) {
         BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
         BlockPos.MutableBlockPos side = new BlockPos.MutableBlockPos();
-        int curX = firePos.getX();
-        int curZ = firePos.getZ();
+        int curX = firePos.getX(), curZ = firePos.getZ();
         boolean offsetUsed = false;
 
         for (int dy = 1; dy <= 14; dy++) {
@@ -1386,9 +1412,7 @@ public final class TemperatureRoomScanner {
                     side.set(curX + d[0], firePos.getY() + dy - 1, curZ + d[1]);
                     if (level.isLoaded(side)) {
                         BlockState ss = level.getBlockState(side);
-                        if ((ss.isAir() || isVentBlock(ss)) && level.canSeeSky(side)) {
-                            openSideExits++;
-                        }
+                        if ((ss.isAir() || isVentBlock(ss)) && level.canSeeSky(side)) openSideExits++;
                     }
                 }
                 if (openSideExits >= 2 && (isPartialSolid(s) || s.is(BlockTags.TRAPDOORS) || s.is(BlockTags.CAMPFIRES))) {
@@ -1420,9 +1444,7 @@ public final class TemperatureRoomScanner {
 
     private static String getBlazeBurnerLevel(BlockState s) {
         for (Property<?> p : s.getProperties()) {
-            if (p.getName().equals("blaze")) {
-                return String.valueOf(s.getValue(p)).toLowerCase(Locale.ROOT);
-            }
+            if (p.getName().equals("blaze")) return String.valueOf(s.getValue(p)).toLowerCase(Locale.ROOT);
         }
         return "none";
     }
@@ -1431,9 +1453,7 @@ public final class TemperatureRoomScanner {
         Block b = s.getBlock();
         byte bk = classifyBlock(b, s);
         if (isSoulBlockSafe(b, bk)) return false;
-        if (isFurnaceLike(b, bk)) {
-            return s.hasProperty(BlockStateProperties.LIT) && s.getValue(BlockStateProperties.LIT);
-        }
+        if (isFurnaceLike(b, bk)) return s.hasProperty(BlockStateProperties.LIT) && s.getValue(BlockStateProperties.LIT);
         return switch (bk) {
             case BK_CAMPFIRE -> isLitCampfire(s);
             case BK_FIRE, BK_LAVA, BK_LAVA_CAULDRON, BK_MAGMA, BK_BURNT_HOT,
@@ -1447,24 +1467,22 @@ public final class TemperatureRoomScanner {
         };
     }
 
-    // ==================== RADIANT, WATTAGE & SAUNA SCAN ====================
+    // ==================== STEFAN-BOLTZMANN RADIANT & BURNER POWER SCAN ====================
 
     private static void updateNearbyBlocks(ServerLevel level, BlockPos pos, BlockPos eyePos,
                                            boolean ultraWarm, PlayerTempData data, RoomExtra extra) {
         double mildSum = 0.0, lampSum = 0.0, domesticSum = 0.0, strongSum = 0.0;
         double lavaSum = 0.0, lavaOccSum = 0.0, coldSum = 0.0, soulColdSum = 0.0;
-        double watts = 0.0, mildWatts = 0.0, lampWatts = 0.0, smokeWatts = 0.0;
+        double sbWarmFlux = 0.0, sbColdFlux = 0.0, sbSoulFlux = 0.0, sbLavaOccFlux = 0.0;
+        double watts = 0.0, mildWatts = 0.0, lampWatts = 0.0, smokeWatts = 0.0, realRoomWatts = 0.0;
         double campProx = 0.0, soulProx = 0.0, stoveProx = 0.0, lavaProx = 0.0, openFireProx = 0.0, magmaProx = 0.0;
         double bestLavaWeight = 0.0;
-        boolean bestLavaBehindGlass = false;
-        boolean bestLavaBehindSolid = false;
+        boolean bestLavaBehindGlass = false, bestLavaBehindSolid = false;
 
         boolean sawFurn = false, sawBlast = false, sawSmok = false, sawBrew = false, sawCandle = false, sawTorch = false;
         boolean sawBlaze = false, sawSteam = false, sawHeatingCask = false, sawIceCrate = false, sawSkillet = false;
         boolean sawChimney = false, sawPortal = false, sawLitHeat = false, sawWetSponge = false;
-        int saunaWaterBlocks = 0;
-        int saunaWaterCauldrons = 0;
-        int amethystCount = 0;
+        int saunaWaterBlocks = 0, saunaWaterCauldrons = 0, amethystCount = 0;
 
         OcclusionResult occRes = new OcclusionResult();
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
@@ -1489,11 +1507,9 @@ public final class TemperatureRoomScanner {
                     Block b = state.getBlock();
                     boolean inSameRoom = !checkRoomMembership || extra.isInsideOrBorder(bx, by, bz);
 
-                    // Count real water blocks / cauldrons inside the SAME room (no 1x1 puddle bug!)
                     if (inSameRoom && dist <= 4.5) {
-                        if (state.is(Blocks.WATER)) {
-                            saunaWaterBlocks++;
-                        } else if (state.is(Blocks.WATER_CAULDRON)
+                        if (state.is(Blocks.WATER)) saunaWaterBlocks++;
+                        else if (state.is(Blocks.WATER_CAULDRON)
                                 && state.hasProperty(LayeredCauldronBlock.LEVEL)
                                 && state.getValue(LayeredCauldronBlock.LEVEL) >= 1) {
                             saunaWaterCauldrons++;
@@ -1523,13 +1539,16 @@ public final class TemperatureRoomScanner {
                         if (bk == BK_SOUL_CAMPFIRE || bk == BK_CAMPFIRE) {
                             if (isLitCampfire(state)) {
                                 soulColdSum += 7.5 * falloff;
+                                sbSoulFlux += -stefanBoltzmannFlux(246.0, 0.55, dist, occ, 1.0);
                                 soulProx = Math.max(soulProx, prox);
                             }
                         } else if (bk == BK_SOUL_FIRE || bk == BK_FIRE) {
                             soulColdSum += 6.5 * falloff;
+                            sbSoulFlux += -stefanBoltzmannFlux(250.0, 0.45, dist, occ, 1.0);
                             soulProx = Math.max(soulProx, prox);
                         } else {
                             soulColdSum += 2.2 * falloff;
+                            sbSoulFlux += -stefanBoltzmannFlux(262.0, 0.18, dist, occ, 1.0);
                             soulProx = Math.max(soulProx, prox * 0.55);
                         }
                         continue;
@@ -1538,10 +1557,11 @@ public final class TemperatureRoomScanner {
                     if (bk == BK_INERT && isFurnaceLike(b, bk)) {
                         if (state.hasProperty(BlockStateProperties.LIT) && state.getValue(BlockStateProperties.LIT)) {
                             domesticSum += 4.2 * falloff * plume;
+                            sbWarmFlux += stefanBoltzmannFlux(680.0, 0.22, dist, occ, plume);
                             watts += 4.2 * wattOcc;
+                            realRoomWatts += 650.0 * wattOcc;
                             smokeWatts += 4.2 * wattOcc;
-                            sawFurn = true;
-                            sawLitHeat = true;
+                            sawFurn = true; sawLitHeat = true;
                             if (!sawChimney && hasOpenChimneyFlue(level, cursor)) sawChimney = true;
                         }
                         continue;
@@ -1549,12 +1569,16 @@ public final class TemperatureRoomScanner {
 
                     switch (bk) {
                         case BK_LAVA -> {
+                            double flux = stefanBoltzmannFlux(1280.0, 0.55, dist, occ, plume);
                             if (hitSolid && !hitGlass) {
                                 lavaOccSum += 10.0 * falloff;
+                                sbLavaOccFlux += flux;
                             } else {
                                 lavaSum += 15.5 * falloff * plume;
+                                sbWarmFlux += flux;
                             }
                             watts += 14.0 * wattOcc;
+                            realRoomWatts += 1800.0 * wattOcc;
                             smokeWatts += 12.0 * wattOcc;
                             double lp = Mth.clamp(prox * (dyHeat > 0 ? 1.25 : 1.0), 0.0, 1.0);
                             lavaProx = Math.max(lavaProx, lp);
@@ -1566,9 +1590,10 @@ public final class TemperatureRoomScanner {
                             sawLitHeat = true;
                         }
                         case BK_LAVA_CAULDRON -> {
-                            // Toned down: contained iron cauldron trash-can shouldn't boil a starter house
                             lavaOccSum += 4.5 * falloff;
+                            sbLavaOccFlux += stefanBoltzmannFlux(820.0, 0.24, dist, occ, plume);
                             watts += 3.5 * wattOcc;
+                            realRoomWatts += 420.0 * wattOcc;
                             smokeWatts += 1.5 * wattOcc;
                             double lp = prox * 0.45;
                             lavaProx = Math.max(lavaProx, lp);
@@ -1587,9 +1612,10 @@ public final class TemperatureRoomScanner {
                         }
                         case BK_CAMPFIRE -> {
                             if (isLitCampfire(state)) {
-                                // Balanced cozy warmth: 1 campfire warms a cold hut comfortably instead of roasting it!
                                 strongSum += 8.2 * falloff * plume;
+                                sbWarmFlux += stefanBoltzmannFlux(820.0, 0.28, dist, occ, plume);
                                 watts += 6.0 * wattOcc;
+                                realRoomWatts += 950.0 * wattOcc;
                                 smokeWatts += 6.0 * wattOcc;
                                 campProx = Math.max(campProx, prox);
                                 sawLitHeat = true;
@@ -1598,20 +1624,26 @@ public final class TemperatureRoomScanner {
                         }
                         case BK_FIRE -> {
                             strongSum += 9.5 * falloff * plume;
+                            sbWarmFlux += stefanBoltzmannFlux(940.0, 0.40, dist, occ, plume);
                             watts += 7.5 * wattOcc;
+                            realRoomWatts += 1200.0 * wattOcc;
                             smokeWatts += 7.5 * wattOcc;
                             openFireProx = Math.max(openFireProx, prox);
                             sawLitHeat = true;
                         }
                         case BK_MAGMA -> {
                             strongSum += 5.2 * falloff * plume;
+                            sbWarmFlux += stefanBoltzmannFlux(740.0, 0.24, dist, occ, plume);
                             watts += 3.8 * wattOcc;
+                            realRoomWatts += 520.0 * wattOcc;
                             smokeWatts += 1.5 * wattOcc;
                             magmaProx = Math.max(magmaProx, prox);
                         }
                         case BK_BURNT_HOT, BK_HEAT_TAG, BK_EXTRA_HEAT -> {
                             strongSum += 8.2 * falloff * plume;
+                            sbWarmFlux += stefanBoltzmannFlux(820.0, 0.28, dist, occ, plume);
                             watts += 6.0 * wattOcc;
+                            realRoomWatts += 900.0 * wattOcc;
                             smokeWatts += 6.0 * wattOcc;
                             openFireProx = Math.max(openFireProx, prox * 0.80);
                             sawLitHeat = true;
@@ -1621,64 +1653,58 @@ public final class TemperatureRoomScanner {
                             String bl = getBlazeBurnerLevel(state);
                             if (bl.equals("seething")) {
                                 strongSum += 12.0 * falloff * plume;
-                                watts += 9.5 * wattOcc;
-                                smokeWatts += 9.5 * wattOcc;
-                                sawBlaze = true; sawLitHeat = true;
-                                stoveProx = Math.max(stoveProx, prox * 0.9);
+                                sbWarmFlux += stefanBoltzmannFlux(1020.0, 0.34, dist, occ, plume);
+                                watts += 9.5 * wattOcc; realRoomWatts += 1400.0 * wattOcc; smokeWatts += 9.5 * wattOcc;
+                                sawBlaze = true; sawLitHeat = true; stoveProx = Math.max(stoveProx, prox * 0.9);
                                 if (!sawChimney && hasOpenChimneyFlue(level, cursor)) sawChimney = true;
                             } else if (bl.equals("kindled")) {
                                 domesticSum += 7.5 * falloff * plume;
-                                watts += 6.0 * wattOcc;
-                                smokeWatts += 6.0 * wattOcc;
-                                sawBlaze = true; sawLitHeat = true;
-                                stoveProx = Math.max(stoveProx, prox * 0.9);
+                                sbWarmFlux += stefanBoltzmannFlux(820.0, 0.25, dist, occ, plume);
+                                watts += 6.0 * wattOcc; realRoomWatts += 900.0 * wattOcc; smokeWatts += 6.0 * wattOcc;
+                                sawBlaze = true; sawLitHeat = true; stoveProx = Math.max(stoveProx, prox * 0.9);
                             } else if (bl.equals("fading")) {
                                 domesticSum += 3.2 * falloff;
-                                watts += 2.4 * wattOcc;
-                                smokeWatts += 1.6 * wattOcc;
+                                sbWarmFlux += stefanBoltzmannFlux(600.0, 0.18, dist, occ, 1.0);
+                                watts += 2.4 * wattOcc; realRoomWatts += 350.0 * wattOcc; smokeWatts += 1.6 * wattOcc;
                                 sawBlaze = true; sawLitHeat = true;
                             }
                         }
                         case BK_STEAM_ENGINE -> {
-                            // Mild passive heat so unpowered decorative engines never cook rooms
                             domesticSum += 3.0 * falloff * plume;
-                            watts += 3.0 * wattOcc;
-                            smokeWatts += 1.5 * wattOcc;
+                            sbWarmFlux += stefanBoltzmannFlux(520.0, 0.22, dist, occ, plume);
+                            watts += 3.0 * wattOcc; realRoomWatts += 420.0 * wattOcc; smokeWatts += 1.5 * wattOcc;
                             sawSteam = true; sawLitHeat = true;
                         }
                         case BK_HEATING_CASK -> {
                             domesticSum += 4.8 * falloff;
-                            watts += 4.5 * wattOcc;
-                            smokeWatts += 2.5 * wattOcc;
-                            sawHeatingCask = true; sawLitHeat = true;
-                            stoveProx = Math.max(stoveProx, prox * 0.8);
+                            sbWarmFlux += stefanBoltzmannFlux(640.0, 0.24, dist, occ, 1.0);
+                            watts += 4.5 * wattOcc; realRoomWatts += 600.0 * wattOcc; smokeWatts += 2.5 * wattOcc;
+                            sawHeatingCask = true; sawLitHeat = true; stoveProx = Math.max(stoveProx, prox * 0.8);
                         }
                         case BK_COOKING_POT -> {
                             below.set(bx, by - 1, bz);
                             if (level.isLoaded(below) && isLitHeatBlock(level.getBlockState(below))) {
                                 domesticSum += 3.0 * falloff;
-                                watts += 2.5 * wattOcc;
-                                smokeWatts += 1.0 * wattOcc;
-                                stoveProx = Math.max(stoveProx, prox * 0.85);
-                                sawLitHeat = true;
+                                sbWarmFlux += stefanBoltzmannFlux(520.0, 0.16, dist, occ, 1.0);
+                                watts += 2.5 * wattOcc; realRoomWatts += 320.0 * wattOcc; smokeWatts += 1.0 * wattOcc;
+                                stoveProx = Math.max(stoveProx, prox * 0.85); sawLitHeat = true;
                             }
                         }
                         case BK_SKILLET -> {
                             below.set(bx, by - 1, bz);
                             if (level.isLoaded(below) && isLitHeatBlock(level.getBlockState(below))) {
                                 domesticSum += 2.6 * falloff;
-                                watts += 2.0 * wattOcc;
-                                smokeWatts += 0.8 * wattOcc;
+                                sbWarmFlux += stefanBoltzmannFlux(500.0, 0.14, dist, occ, 1.0);
+                                watts += 2.0 * wattOcc; realRoomWatts += 260.0 * wattOcc; smokeWatts += 0.8 * wattOcc;
                                 sawSkillet = true; sawLitHeat = true;
                             }
                         }
                         case BK_STOVE -> {
                             if (!state.hasProperty(BlockStateProperties.LIT) || state.getValue(BlockStateProperties.LIT)) {
                                 domesticSum += 4.8 * falloff * plume;
-                                watts += 4.8 * wattOcc;
-                                smokeWatts += 4.4 * wattOcc;
-                                stoveProx = Math.max(stoveProx, prox * 0.9);
-                                sawLitHeat = true;
+                                sbWarmFlux += stefanBoltzmannFlux(700.0, 0.24, dist, occ, plume);
+                                watts += 4.8 * wattOcc; realRoomWatts += 750.0 * wattOcc; smokeWatts += 4.4 * wattOcc;
+                                stoveProx = Math.max(stoveProx, prox * 0.9); sawLitHeat = true;
                                 if (!sawChimney && hasOpenChimneyFlue(level, cursor)) sawChimney = true;
                             }
                         }
@@ -1686,9 +1712,10 @@ public final class TemperatureRoomScanner {
                             if (state.hasProperty(BlockStateProperties.LIT) && state.getValue(BlockStateProperties.LIT)) {
                                 double fBase = b == Blocks.BLAST_FURNACE ? 5.4 : (b == Blocks.SMOKER ? 4.2 : 4.0);
                                 double fWatt = b == Blocks.BLAST_FURNACE ? 6.0 : 4.0;
+                                double srcK = b == Blocks.BLAST_FURNACE ? 760.0 : 660.0;
                                 domesticSum += fBase * falloff * plume;
-                                watts += fWatt * wattOcc;
-                                smokeWatts += fWatt * wattOcc;
+                                sbWarmFlux += stefanBoltzmannFlux(srcK, 0.24, dist, occ, plume);
+                                watts += fWatt * wattOcc; realRoomWatts += (fWatt * 155.0) * wattOcc; smokeWatts += fWatt * wattOcc;
                                 if (b == Blocks.FURNACE) sawFurn = true;
                                 if (b == Blocks.BLAST_FURNACE) sawBlast = true;
                                 if (b == Blocks.SMOKER) sawSmok = true;
@@ -1702,22 +1729,21 @@ public final class TemperatureRoomScanner {
                                     || (state.hasProperty(BrewingStandBlock.HAS_BOTTLE[2]) && state.getValue(BrewingStandBlock.HAS_BOTTLE[2]));
                             if (active) {
                                 mildSum += 1.6 * falloff;
-                                mildWatts += 0.40 * wattOcc;
-                                sawBrew = true;
+                                sbWarmFlux += stefanBoltzmannFlux(460.0, 0.08, dist, occ, 1.0);
+                                mildWatts += 0.40 * wattOcc; sawBrew = true;
                             }
                         }
                         case BK_CANDLE -> {
                             if (state.hasProperty(BlockStateProperties.LIT) && state.getValue(BlockStateProperties.LIT)) {
                                 mildSum += 1.2 * falloff;
-                                mildWatts += 0.30 * wattOcc;
-                                sawCandle = true;
+                                sbWarmFlux += stefanBoltzmannFlux(480.0, 0.025, dist, occ, 1.0);
+                                mildWatts += 0.30 * wattOcc; sawCandle = true;
                             }
                         }
                         case BK_MILD_TORCH, BK_MILD_TAG, BK_EXTRA_MILD -> {
-                            // Anti-mob lighting stays cozy and never cooks a base (capped in TemperaturePhysics!)
                             mildSum += 2.0 * falloff;
-                            mildWatts += 0.40 * wattOcc;
-                            sawTorch = true;
+                            sbWarmFlux += stefanBoltzmannFlux(520.0, 0.035, dist, occ, 1.0);
+                            mildWatts += 0.40 * wattOcc; sawTorch = true;
                         }
                         case BK_MILD_LAMP -> {
                             boolean lit = !state.hasProperty(BlockStateProperties.LIT) || state.getValue(BlockStateProperties.LIT);
@@ -1728,41 +1754,43 @@ public final class TemperatureRoomScanner {
                         }
                         case BK_NETHER_PORTAL -> {
                             if (ultraWarm) {
-                                coldSum += 2.2 * falloff;
-                                watts -= 1.0 * wattOcc;
+                                coldSum += 2.2 * falloff; watts -= 1.0 * wattOcc;
                             } else {
-                                mildSum += 1.8 * falloff;
-                                mildWatts += 0.40 * wattOcc;
+                                mildSum += 1.8 * falloff; mildWatts += 0.40 * wattOcc;
                             }
                             sawPortal = true;
                         }
-                        case BK_SNOW_BLOCK -> {
-                            // Packed snow insulates gently rather than acting as an AC unit
-                        }
+                        case BK_SNOW_BLOCK -> { /* Packed snow insulates cleanly */ }
                         case BK_ICE -> {
                             coldSum += 3.0 * falloff;
-                            watts -= 1.8 * wattOcc;
+                            sbColdFlux += -stefanBoltzmannFlux(268.0, 0.65, dist, occ, 1.0);
+                            watts -= 1.8 * wattOcc; realRoomWatts -= 180.0 * wattOcc;
                         }
                         case BK_PACKED_ICE -> {
                             coldSum += 4.2 * falloff;
-                            watts -= 2.6 * wattOcc;
+                            sbColdFlux += -stefanBoltzmannFlux(258.0, 0.65, dist, occ, 1.0);
+                            watts -= 2.6 * wattOcc; realRoomWatts -= 260.0 * wattOcc;
                         }
                         case BK_BLUE_ICE -> {
                             coldSum += 5.6 * falloff;
-                            watts -= 3.8 * wattOcc;
+                            sbColdFlux += -stefanBoltzmannFlux(248.0, 0.70, dist, occ, 1.0);
+                            watts -= 3.8 * wattOcc; realRoomWatts -= 380.0 * wattOcc;
                         }
                         case BK_POWDER_SNOW, BK_POWDER_SNOW_CAULDRON -> {
                             coldSum += 4.5 * falloff;
-                            watts -= 2.4 * wattOcc;
+                            sbColdFlux += -stefanBoltzmannFlux(256.0, 0.55, dist, occ, 1.0);
+                            watts -= 2.4 * wattOcc; realRoomWatts -= 240.0 * wattOcc;
                         }
                         case BK_ICE_CRATE -> {
                             coldSum += 5.0 * falloff;
-                            watts -= 3.2 * wattOcc;
+                            sbColdFlux += -stefanBoltzmannFlux(254.0, 0.65, dist, occ, 1.0);
+                            watts -= 3.2 * wattOcc; realRoomWatts -= 320.0 * wattOcc;
                             sawIceCrate = true;
                         }
                         case BK_COLD_TAG, BK_EXTRA_COLD -> {
                             coldSum += 4.5 * falloff;
-                            watts -= 2.5 * wattOcc;
+                            sbColdFlux += -stefanBoltzmannFlux(255.0, 0.60, dist, occ, 1.0);
+                            watts -= 2.5 * wattOcc; realRoomWatts -= 250.0 * wattOcc;
                         }
                         default -> {}
                     }
@@ -1785,6 +1813,12 @@ public final class TemperatureRoomScanner {
         data.rawColdSum = coldSum;
         data.rawSoulColdSum = soulColdSum;
         data.roomTotalWatts = watts + data.rawMildWatts + data.rawLampWatts;
+
+        extra.burnerWattsReal = realRoomWatts + (data.rawMildWatts + data.rawLampWatts) * 75.0;
+        extra.radFluxWarmWm2 = sbWarmFlux + extra.doorBleedWarm * 14.0;
+        extra.radFluxColdWm2 = sbColdFlux + extra.doorBleedCold * 14.0;
+        extra.radFluxSoulWm2 = sbSoulFlux + extra.doorBleedSoul * 14.0;
+        extra.radFluxLavaOccWm2 = sbLavaOccFlux;
         extra.smokeWatts = smokeWatts;
         extra.lavaBehindGlass = bestLavaBehindGlass;
         extra.lavaBehindSolidWall = bestLavaBehindSolid;
@@ -1813,7 +1847,6 @@ public final class TemperatureRoomScanner {
         data.cachedWetSponge = sawWetSponge;
         data.cachedAmethystGeode = amethystCount >= 4;
 
-        // Real Sauna: enclosed 12..140 vol + >= 2 water blocks OR cauldron + heat (works INSIDE the pool!)
         boolean warmForSauna = sawHeatingCask || campProx > 0.15 || magmaProx > 0.15 || sawSteam
                 || (lavaProx > 0.15 && lavaProx < 0.55 && !bestLavaBehindSolid);
         data.cachedSauna = TemperatureConfig.COMMON.enableSauna.get()
@@ -1870,14 +1903,10 @@ public final class TemperatureRoomScanner {
         double mobHeat = 0.0, mobCool = 0.0, mobWind = 0.0;
         for (LivingEntity le : level.getEntitiesOfClass(LivingEntity.class, box, e -> e != player && e.isAlive())) {
             double d = Math.max(1.0, Math.sqrt(le.distanceToSqr(player)));
-            if (le instanceof Blaze || le instanceof MagmaCube || le instanceof Ghast) {
-                mobHeat += 3.2 / d;
-            } else if (le instanceof SnowGolem || le instanceof Stray || le instanceof PolarBear) {
-                mobCool += 2.6 / d;
-            } else if (le instanceof Breeze) {
-                mobCool += 1.6 / d;
-                mobWind = Math.max(mobWind, 0.55);
-            } else if (inWater && (le instanceof Guardian || le instanceof ElderGuardian)) {
+            if (le instanceof Blaze || le instanceof MagmaCube || le instanceof Ghast) mobHeat += 3.2 / d;
+            else if (le instanceof SnowGolem || le instanceof Stray || le instanceof PolarBear) mobCool += 2.6 / d;
+            else if (le instanceof Breeze) { mobCool += 1.6 / d; mobWind = Math.max(mobWind, 0.55); }
+            else if (inWater && (le instanceof Guardian || le instanceof ElderGuardian)) {
                 mobCool += (le instanceof ElderGuardian ? 2.2 : 1.1) / d;
             }
         }
@@ -1889,27 +1918,19 @@ public final class TemperatureRoomScanner {
     // ==================== DRIPSTONE & WATERFALL MIST ====================
 
     private static void updateMicroMist(ServerLevel level, BlockPos pos, PlayerTempData data) {
-        boolean drip = false;
-        boolean spray = false;
+        boolean drip = false, spray = false;
         BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
-
         for (int dy = 2; dy <= 5; dy++) {
             m.set(pos.getX(), pos.getY() + dy, pos.getZ());
             if (!level.isLoaded(m)) break;
-            if (level.getBlockState(m).is(Blocks.POINTED_DRIPSTONE)) {
-                drip = true;
-                break;
-            }
+            if (level.getBlockState(m).is(Blocks.POINTED_DRIPSTONE)) { drip = true; break; }
         }
         for (int[] d : WALL_DIRS_4) {
             for (int dist = 1; dist <= 2; dist++) {
                 m.set(pos.getX() + d[0] * dist, pos.getY() + 1, pos.getZ() + d[1] * dist);
                 if (!level.isLoaded(m)) break;
                 FluidState fs = level.getFluidState(m);
-                if (fs.is(FluidTags.WATER) && !fs.isSource()) {
-                    spray = true;
-                    break;
-                }
+                if (fs.is(FluidTags.WATER) && !fs.isSource()) { spray = true; break; }
             }
             if (spray) break;
         }
@@ -1921,15 +1942,11 @@ public final class TemperatureRoomScanner {
 
     private static boolean isFanTransparent(BlockState s, byte bk) {
         if (s.isAir() || s.is(BlockTags.LEAVES) || s.is(BlockTags.ALL_SIGNS)
-                || isPermeableGrille(s) || isOpenThreshold(s) || isIgnoreOverhead(s)) {
-            return true;
-        }
+                || isPermeableGrille(s) || isOpenThreshold(s) || isIgnoreOverhead(s)) return true;
         if (s.getFluidState().is(FluidTags.WATER)) return true;
         if (bk == BK_COLD_TAG || bk == BK_ICE || bk == BK_PACKED_ICE || bk == BK_BLUE_ICE
                 || bk == BK_SNOW_BLOCK || bk == BK_ICE_CRATE || bk == BK_EXTRA_COLD
-                || bk == BK_SOUL_CAMPFIRE || bk == BK_SOUL_FIRE || bk == BK_SOUL_LIGHT) {
-            return true;
-        }
+                || bk == BK_SOUL_CAMPFIRE || bk == BK_SOUL_FIRE || bk == BK_SOUL_LIGHT) return true;
         if (isLitHeatBlock(s)) return true;
         Block b = s.getBlock();
         if (b == Blocks.WATER || b == Blocks.WATER_CAULDRON) return true;
@@ -1943,12 +1960,9 @@ public final class TemperatureRoomScanner {
         return ms.hasProperty(BlockStateProperties.WATERLOGGED) && ms.getValue(BlockStateProperties.WATERLOGGED);
     }
 
-    private static void updateCreateFans(ServerLevel level, BlockPos center,
-                                         PlayerTempData data, RoomExtra extra) {
-        double heatSum = 0.0;
-        double windSum = 0.0;
+    private static void updateCreateFans(ServerLevel level, BlockPos center, PlayerTempData data, RoomExtra extra) {
+        double heatSum = 0.0, windSum = 0.0, bestMag = 0.0;
         int bestKind = 0;
-        double bestMag = 0.0;
         boolean anySteamMist = false;
 
         BlockPos[] origins = {center.above(), center};
@@ -2000,19 +2014,12 @@ public final class TemperatureRoomScanner {
 
                                 int streamKind;
                                 double baseDelta;
-                                if (sawHot && sawWater) {
-                                    streamKind = 2; baseDelta = +2.4; anySteamMist = true;
-                                } else if (sawSoul) {
-                                    streamKind = 5; baseDelta = -5.5;
-                                } else if (sawHot) {
-                                    streamKind = 1; baseDelta = +7.0;
-                                } else if (sawIce) {
-                                    streamKind = 3; baseDelta = -6.5;
-                                } else if (sawWater) {
-                                    streamKind = 2; baseDelta = -3.8;
-                                } else {
-                                    streamKind = 4; baseDelta = 0.0;
-                                }
+                                if (sawHot && sawWater) { streamKind = 2; baseDelta = +2.4; anySteamMist = true; }
+                                else if (sawSoul) { streamKind = 5; baseDelta = -5.5; }
+                                else if (sawHot) { streamKind = 1; baseDelta = +7.0; }
+                                else if (sawIce) { streamKind = 3; baseDelta = -6.5; }
+                                else if (sawWater) { streamKind = 2; baseDelta = -3.8; }
+                                else { streamKind = 4; baseDelta = 0.0; }
 
                                 double rpmScale = Mth.clamp(0.65 + (absRpm / 128.0) * 0.55, 0.65, 1.25);
                                 double distFalloff = Mth.clamp(1.0 - (dist - 1) * 0.065, 0.52, 1.0);
@@ -2022,18 +2029,13 @@ public final class TemperatureRoomScanner {
                                 heatSum += delta;
                                 windSum += fanWind;
                                 double mag = Math.abs(delta) + (streamKind == 4 ? 0.1 : 0.0);
-                                if (mag > bestMag) {
-                                    bestMag = mag;
-                                    bestKind = streamKind;
-                                }
+                                if (mag > bestMag) { bestMag = mag; bestKind = streamKind; }
                             }
                         }
                         break;
                     }
 
-                    if (!isFanTransparent(s, bk) && s.blocksMotion()) {
-                        break;
-                    }
+                    if (!isFanTransparent(s, bk) && s.blocksMotion()) break;
                 }
             }
         }
