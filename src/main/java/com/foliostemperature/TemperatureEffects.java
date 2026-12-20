@@ -140,7 +140,7 @@ public final class TemperatureEffects {
         if (!priority) {
             if (!TemperatureConfig.COMMON.enableFunGimmicks.get()) return;
             if (data.globalWhisperCd > 0 || inCombat(player)) return;
-            if (data.flavorCooldowns.containsKey(flavorName) || data.recentFlavors.containsKey(flavorName)) return;
+            if (data.flavorCooldowns.contains(flavorName) || data.recentFlavors.containsKey(flavorName)) return;
         }
         data.flavorCooldowns.put(flavorName, cooldownTicks);
         data.recordRecentFlavor(flavorName);
