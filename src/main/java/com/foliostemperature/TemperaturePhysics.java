@@ -6,6 +6,7 @@ import com.foliostemperature.FoliosTemperature.ShelterKind;
 import com.foliostemperature.FoliosTemperature.TemperatureConfig;
 import com.foliostemperature.FoliosTemperature.TemperatureState;
 import com.foliostemperature.TemperatureCatalog.BiomeClimate;
+import com.foliostemperature.TemperatureRoomScanner.RoomExtra;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
@@ -28,6 +29,7 @@ import net.minecraft.world.entity.animal.camel.Camel;
 import net.minecraft.world.entity.monster.Strider;
 import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.ArmorMaterials;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.DyedItemColor;
@@ -35,21 +37,104 @@ import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static com.foliostemperature.TemperatureData.*;
 
 public final class TemperaturePhysics {
-    private static final double COMFORT_LOW_C = 17.0;
-    private static final double COMFORT_HIGH_C = 25.0;
+    // Grounded light-activity outdoor thermoneutral zone (ASHRAE/ISO adjusted for walking)
+    private static final double COMFORT_LOW_C = 16.6;
+    private static final double COMFORT_HIGH_C = 24.4;
+
+    // Smooth decimal target transfer curve constants
+    private static final double COLD_DIVISOR = 6.85;
+    private static final double COLD_EXPONENT = 1.17;
+    private static final double HEAT_DIVISOR = 6.35;
+    private static final double HEAT_EXPONENT = 1.15;
+
+    // Underwater conduction anchors (water conducts ~25x faster than air)
+    private static final double WATER_NEUTRAL_C = 26.8;
+    private static final double WATER_CONDUCT_MULT = 1.42;
+
+    // Hysteresis thresholds prevent flickering whispers/badges right on boundary decimals
+    private static final double SHIVER_ENTER_C = 35.0;
+    private static final double SHIVER_EXIT_C = 35.32;
+    private static final double SWEAT_ENTER_C = 39.15;
+    private static final double SWEAT_ENTER_ADAPT_C = 38.75;
+    private static final double SWEAT_EXIT_C = 38.72;
+    private static final double SWEAT_SHEEN_CAP = 0.175;
+
+    // Smoke-heavy burner threshold for stuffiness (torches/candles excluded!)
+    private static final double STUFFY_SMOKE_WATTS_MIN = 14.8;
+
+    private static final long EXTRA_STALE_NANOS = 300_000_000_000L; // 5 min safety prune
+    private static final ConcurrentHashMap<UUID, PhysicsExtra> EXTRA_CACHE = new ConcurrentHashMap<>();
+    private static long lastPruneNanos;
+
+    public static final class PhysicsExtra {
+        public boolean recentAmbientSeeded;
+        public boolean shiverActiveHyst;
+        public boolean sweatActiveHyst;
+        public double cloudWetBlend;         // smooth 0..1 overcast/rain damping transition
+        public double postRainHumidBoost;    // warm-biome steamy humidity spike after rain ends
+        public boolean hasPrevPos;
+        public double prevPosX;
+        public double prevPosZ;
+        public int prevTickCount = -1;
+        public double smoothedVehicleSpeed;  // real displacement speed (blocks/tick)
+        public String prevDimKey = "";
+        public double dbgRescueDelta;        // exact rescue-floor adjustment for /temperature explain
+        public double dbgWaterDelta;         // exact water conduction delta (zero double-counting!)
+        public boolean sunHeatingActive;     // independent of single-slot armorStatus masking
+        public int postWakeQuietTicks;       // suppresses spurious thermal shock right after sleep
+        long lastTouchNanos = System.nanoTime();
+    }
 
     private TemperaturePhysics() {}
+
+    public static PhysicsExtra getExtra(ServerPlayer player) {
+        return EXTRA_CACHE.computeIfAbsent(player.getUUID(), id -> new PhysicsExtra());
+    }
+
+    public static double getRescueDelta(UUID uuid) {
+        PhysicsExtra px = EXTRA_CACHE.get(uuid);
+        return px != null ? px.dbgRescueDelta : 0.0;
+    }
+
+    public static void clearExtra(UUID uuid) {
+        EXTRA_CACHE.remove(uuid);
+    }
+
+    public static void markNeedsAmbientReseed(UUID uuid) {
+        PhysicsExtra px = EXTRA_CACHE.get(uuid);
+        if (px != null) {
+            px.recentAmbientSeeded = false;
+            px.hasPrevPos = false;
+            px.smoothedVehicleSpeed = 0.0;
+            px.postWakeQuietTicks = 160;
+        }
+    }
+
+    private static void pruneStaleExtrasIfDue() {
+        long now = System.nanoTime();
+        if (now - lastPruneNanos < 60_000_000_000L) return;
+        lastPruneNanos = now;
+        Iterator<Map.Entry<UUID, PhysicsExtra>> it = EXTRA_CACHE.entrySet().iterator();
+        while (it.hasNext()) {
+            if (now - it.next().getValue().lastTouchNanos > EXTRA_STALE_NANOS) {
+                it.remove();
+            }
+        }
+    }
 
     /** Smooth diminishing-returns saturation curve: bounded [0, max), zero cliff caps. */
     public static double saturate(double rawSum, double max, double k) {
@@ -57,7 +142,7 @@ public final class TemperaturePhysics {
         return max * (1.0 - Math.exp(-rawSum / k));
     }
 
-    /** NOAA Wind Chill delta in degC (Ta <= 10C, V > 4.8 km/h), blended across 10..14C. */
+    /** NOAA Wind Chill delta in degC (Ta <= 10C, V > 4.8 km/h), blended smoothly across 10..14C. */
     private static double computeWindChillDelta(double airC, double windKmh) {
         if (airC >= 14.0 || windKmh <= 4.8) return 0.0;
         double vPow = Math.pow(Math.min(windKmh, 80.0), 0.16);
@@ -67,9 +152,12 @@ public final class TemperaturePhysics {
         return Mth.clamp(delta * blend, -18.0, 0.0);
     }
 
-    /** NWS Rothfusz Heat Index delta in degC (Ta >= 27C), blended smoothly across 24..27C. */
+    /**
+     * NWS Rothfusz Heat Index delta in degC with soft asymptotic cap (~8.8C) and 26..29C blend,
+     * so humid open-sky jungles feel authentically muggy without roasting hotter than the Nether!
+     */
     private static double computeHeatIndexDelta(double airC, double rhPct) {
-        if (airC <= 24.0 || rhPct < 30.0) return 0.0;
+        if (airC <= 26.0 || rhPct < 30.0) return 0.0;
         double tF = airC * 1.8 + 32.0;
         double rh = Mth.clamp(rhPct, 0.0, 100.0);
         double hiF = -42.379 + 2.04901523 * tF + 10.14333127 * rh
@@ -82,16 +170,42 @@ public final class TemperaturePhysics {
             hiF += ((rh - 85.0) / 10.0) * ((87.0 - tF) / 5.0);
         }
         double hiC = (hiF - 32.0) / 1.8;
-        double delta = Math.max(0.0, hiC - airC);
-        double blendT = Mth.clamp((airC - 24.0) / 3.0, 0.0, 1.0);
-        double blendRh = Mth.clamp((rh - 30.0) / 15.0, 0.0, 1.0);
-        return Mth.clamp(delta * blendT * blendRh, 0.0, 14.0);
+        double rawDelta = Math.max(0.0, hiC - airC);
+        double blendT = Mth.clamp((airC - 26.0) / 3.0, 0.0, 1.0);
+        double blendRh = Mth.clamp((rh - 30.0) / 18.0, 0.0, 1.0);
+        return saturate(rawDelta * blendT * blendRh, 8.8, 6.2);
+    }
+
+    private static double computeDisplacementSpeed(ServerPlayer player, PhysicsExtra px) {
+        double curX = player.getX();
+        double curZ = player.getZ();
+        int curTick = player.tickCount;
+        double inst = 0.0;
+        if (px.hasPrevPos && curTick > px.prevTickCount && (curTick - px.prevTickCount) <= 4) {
+            double dtTicks = curTick - px.prevTickCount;
+            double dx = curX - px.prevPosX;
+            double dz = curZ - px.prevPosZ;
+            double dist = Math.sqrt(dx * dx + dz * dz) / dtTicks;
+            // Reject teleports (> 2.5 blocks/tick is ~180 km/h)
+            if (dist <= 2.5) inst = dist;
+        }
+        px.prevPosX = curX;
+        px.prevPosZ = curZ;
+        px.prevTickCount = curTick;
+        px.hasPrevPos = true;
+        px.smoothedVehicleSpeed += (inst - px.smoothedVehicleSpeed) * 0.25;
+        return px.smoothedVehicleSpeed;
     }
 
     public static void tickPlayer(ServerPlayer player, PlayerTempData data) {
+        pruneStaleExtrasIfDue();
         ServerLevel level = player.serverLevel();
         BlockPos pos = player.blockPosition();
         BalancePreset preset = TemperatureConfig.COMMON.balancePreset.get();
+        PhysicsExtra px = getExtra(player);
+        px.lastTouchNanos = System.nanoTime();
+        if (px.postWakeQuietTicks > 0) px.postWakeQuietTicks--;
+
         data.tickTimers();
 
         if (data.restedTicks > 0 && !player.isSleeping()) {
@@ -102,24 +216,40 @@ public final class TemperaturePhysics {
             data.graceTicks = TemperatureConfig.COMMON.gracePeriodSeconds.get() * 20;
         }
 
-        // Guard against admin /time set jumps causing fake thermal shock
-        long fullDayTime = level.getDayTime();
-        if (data.prevDayTime >= 0L && Math.abs(fullDayTime - data.prevDayTime) > 2000L) {
+        // Dimension change safety: cleanly re-seed ambient baseline instead of carrying stale 19C/Nether avg
+        String dimKey = level.dimension().location().toString();
+        if (!dimKey.equals(px.prevDimKey)) {
+            px.prevDimKey = dimKey;
+            px.recentAmbientSeeded = false;
+            px.hasPrevPos = false;
+            px.smoothedVehicleSpeed = 0.0;
             data.outdoorAmbientSeeded = false;
-            data.recentAmbientAvg = 19.0;
+        }
+
+        // Guard against /time set jumps & sleep-skip morning jumps causing fake thermal shock!
+        long fullDayTime = level.getDayTime();
+        if (data.prevDayTime >= 0L && Math.abs(fullDayTime - data.prevDayTime) > 1500L) {
+            data.outdoorAmbientSeeded = false;
+            px.recentAmbientSeeded = false;
+            px.postWakeQuietTicks = Math.max(px.postWakeQuietTicks, 140);
         }
         data.prevDayTime = fullDayTime;
 
         // Clear trapped room air on same-dimension teleport (> 24 blocks jump)
         if (data.lastScanPos != null && pos.distSqr(data.lastScanPos) > 576.0) {
             data.clearSpatialRuntime();
+            TemperatureRoomScanner.getExtra(player).resetTransientAll();
+            px.hasPrevPos = false;
+            px.smoothedVehicleSpeed = 0.0;
         }
 
+        double realDispSpeed = computeDisplacementSpeed(player, px);
         boolean inVessel = TemperatureCatalog.isVesselEntity(player.getVehicle());
         boolean inRealWater = !inVessel && (player.isInWaterOrBubble() || player.isEyeInFluid(FluidTags.WATER));
 
-        // 1. Spatial scan (10t radiant/entities/ocean + 40t BFS room & distant lava/ice)
+        // 1. Spatial scan (floor/cauldron -> horizontal-first BFS room -> radiant/comfort/sauna/fans/entities)
         TemperatureRoomScanner.scanIfDue(player, level, pos, inRealWater, data);
+        RoomExtra rx = TemperatureRoomScanner.getExtra(player);
         boolean inWater = inRealWater || data.cachedInWaterCauldron;
 
         // 2. Cached armor & enchantment scan (dirty flag or every 20t)
@@ -149,7 +279,8 @@ public final class TemperaturePhysics {
                     data.wetness = Math.max(0.0, data.wetness - (nearFireOrSun ? 0.45 : 0.30));
                     data.setScenarioMoment("shake_off_water", 60);
                     if (TemperatureConfig.COMMON.enableParticles.get()) {
-                        level.sendParticles(ParticleTypes.SPLASH, player.getX(), player.getY() + 0.9, player.getZ(), 10, 0.35, 0.25, 0.35, 0.08);
+                        level.sendParticles(ParticleTypes.SPLASH, player.getX(), player.getY() + 0.9, player.getZ(),
+                                10, 0.35, 0.25, 0.35, 0.08);
                     }
                     playSound(level, pos, SoundEvents.PLAYER_SPLASH, 0.18f, 1.45f);
                     TemperatureEffects.whisper(player, data, "shake_off_water", 0x9BD4F5, 900, false, false);
@@ -159,14 +290,14 @@ public final class TemperaturePhysics {
         data.wasOnGround = onGround;
         data.wasCrouching = crouching;
 
-        // 4. Biome, dimension, weather & precipitation
+        // 4. Biome, dimension (supports custom ultraWarm dimensions!), weather & smooth cloud blend
         Holder<Biome> biomeHolder = level.getBiome(pos);
         Biome biome = biomeHolder.value();
         float rawBiomeTemp = biome.getBaseTemperature();
         float downfall = Mth.clamp(biome.getModifiedClimateSettings().downfall(), 0.0f, 1.0f);
         String biomePath = biomeHolder.unwrapKey().map(k -> k.location().getPath()).orElse("").toLowerCase(Locale.ROOT);
 
-        boolean isNether = level.dimension() == Level.NETHER;
+        boolean isNether = level.dimension() == Level.NETHER || level.dimensionType().ultraWarm();
         boolean isEnd = level.dimension() == Level.END;
         boolean hasSky = !isNether && !isEnd && level.dimensionType().hasSkyLight();
 
@@ -176,6 +307,9 @@ public final class TemperaturePhysics {
 
         boolean globalRaining = hasSky && level.isRaining();
         boolean isStorm = globalRaining && level.isThundering();
+        double targetCloud = globalRaining ? (isStorm ? 1.0 : 0.85) : 0.0;
+        px.cloudWetBlend += (targetCloud - px.cloudWetBlend) * (0.14 * dt * 2.0); // smooth ~7s fade
+
         Biome.Precipitation prec = hasSky ? biome.getPrecipitationAt(pos) : Biome.Precipitation.NONE;
         boolean localRaining = globalRaining && prec == Biome.Precipitation.RAIN;
         boolean localSnowing = globalRaining && prec == Biome.Precipitation.SNOW;
@@ -186,12 +320,17 @@ public final class TemperaturePhysics {
 
         if (localRaining && data.shelterKind == ShelterKind.OPEN) {
             data.postRainCoolTicks = 2400;
+            if (bc.baseAmbientC() > 22.5) px.postRainHumidBoost = 14.0;
+        } else if (px.postRainHumidBoost > 0.0) {
+            px.postRainHumidBoost = Math.max(0.0, px.postRainHumidBoost - 0.12 * dt);
         }
         if (localRaining || localSnowing) {
             data.dbgHumidityPct = Math.max(data.dbgHumidityPct, 82.0);
+        } else if (px.postRainHumidBoost > 0.1) {
+            data.dbgHumidityPct = Math.min(96.0, data.dbgHumidityPct + px.postRainHumidBoost);
         }
 
-        // Rain relief when rain starts while overheating outdoors!
+        // Rain relief when rain breaks overheating outdoors!
         if (localRaining && !data.wasRaining && data.bodyTemp >= 38.4 && data.shelterKind == ShelterKind.OPEN && data.loginTicks > 100) {
             data.rainReliefTicks = 240;
             data.setComfort(2, 420);
@@ -202,10 +341,12 @@ public final class TemperaturePhysics {
         }
         data.wasRaining = localRaining;
 
-        // Heated bath / hot spring detection
-        boolean heatedBath = inRealWater && (bc.hotSprings()
+        // Heated bath / hot spring detection — NOW includes water cauldrons in saunas / by campfires!
+        boolean warmCauldron = data.cachedInWaterCauldron
+                && (data.cachedSauna || data.cachedCampfireProx > 0.25 || data.cachedStoveProx > 0.25);
+        boolean heatedBath = warmCauldron || (inRealWater && (bc.hotSprings()
                 || (data.cachedMagmaProx > 0.28 && data.waterDepth <= 4)
-                || (data.cachedCampfireProx > 0.30 && data.shelterKind != ShelterKind.OPEN));
+                || (data.cachedCampfireProx > 0.30 && data.shelterKind != ShelterKind.OPEN)));
         data.cachedInHotSpring = heatedBath;
         data.cachedInSwim = inWater;
 
@@ -230,23 +371,26 @@ public final class TemperaturePhysics {
             data.lastSeasonBucket = sBucket;
         }
 
-        // 6. Solar glare (peaks noon 6000) vs Afternoon Thermal Lag (peaks ~8200 / troughs ~23000)
+        // 6. Solar glare (peaks noon 6000) vs Afternoon Thermal Lag (peaks ~8200) + smooth cloudWetBlend + shadowStrength
         long dayTick = Math.floorMod(fullDayTime, 24000L);
         double solarOffset = 0.0;
         double sunGlareWave = 0.0;
         double dryness = (bc.jungle() || bc.swamp() || bc.lushCave()) ? 0.12 : Mth.clamp(1.0 - data.dbgHumidityPct / 100.0, 0.05, 0.92);
+        double shadeFactor = data.cachedHasShade ? 0.72 : (rx.sunShadowStrength * 0.72);
         boolean shaded = data.cachedHasShade || data.cachedSunShadow;
         int y = pos.getY();
 
         if (hasSky) {
             sunGlareWave = Math.sin((dayTick / 24000.0) * Math.PI * 2.0);
             double airLagWave = Math.sin(((dayTick - 2200.0) / 24000.0) * Math.PI * 2.0);
+            double cloudSunMult = Mth.lerp(px.cloudWetBlend, 1.0, 0.22);
+            double cloudNightMult = Mth.lerp(px.cloudWetBlend, 1.0, 0.45);
+
             if (airLagWave > 0.0) {
                 double highUv = (y >= 192 && sunGlareWave > 0.2 && !globalRaining) ? 1.5 * sunGlareWave : 0.0;
                 double maxSun = (4.0 + dryness * 5.0) * solarSeasonMult + highUv;
-                if (globalRaining) maxSun *= 0.22;
-                if (shaded) maxSun *= 0.28;
-                // Dyed white wool/leather reflects slight sun, black absorbs slightly
+                maxSun *= cloudSunMult;
+                maxSun *= (1.0 - shadeFactor);
                 double albedoMod = TemperatureConfig.COMMON.enableDyedAlbedo.get() ? data.dyedSunAlbedo : 0.0;
                 data.dbgDyedAlbedo = albedoMod;
                 double shadeCut = data.armorSunShade;
@@ -255,9 +399,9 @@ public final class TemperaturePhysics {
                 solarOffset = airLagWave * maxSun;
 
                 // Greenhouse / Sunroom passive solar gain
-                if ((data.cachedGlassRoof > 0.20 || data.cachedGlassWallRatio > 0.30) && !globalRaining) {
+                if ((data.cachedGlassRoof > 0.20 || data.cachedGlassWallRatio > 0.30) && px.cloudWetBlend < 0.7) {
                     double glassGain = Math.max(data.cachedGlassRoof, data.cachedGlassWallRatio * 0.7);
-                    solarOffset += Math.max(0.0, sunGlareWave) * 3.8 * glassGain * solarSeasonMult;
+                    solarOffset += Math.max(0.0, sunGlareWave) * 3.8 * glassGain * solarSeasonMult * cloudSunMult;
                     if (sunGlareWave > 0.45 && bc.baseAmbientC() < 24.0) {
                         TemperatureEffects.whisper(player, data, "sunroom_glass", 0xF4DA88, 2400, false, false);
                     }
@@ -267,14 +411,14 @@ public final class TemperaturePhysics {
                 }
             } else {
                 data.dbgDyedAlbedo = 0.0;
-                double cloudInsul = globalRaining ? 0.45 : 1.0;
-                double nightSwing = (4.8 + dryness * 7.8) * cloudInsul;
+                double aridExtraDrop = data.dbgHumidityPct < 25.0 ? 2.4 : 0.0;
+                double nightSwing = (4.8 + dryness * 7.8 + aridExtraDrop) * cloudNightMult;
                 solarOffset = airLagWave * nightSwing;
-                if (data.cachedGlassRoof > 0.25 && !globalRaining) {
-                    solarOffset -= Math.abs(airLagWave) * 2.2 * data.cachedGlassRoof;
+                if (data.cachedGlassRoof > 0.25 && px.cloudWetBlend < 0.6) {
+                    solarOffset -= Math.abs(airLagWave) * 2.2 * data.cachedGlassRoof * cloudNightMult;
                 }
             }
-            if (!globalRaining && data.postRainCoolTicks > 0 && data.shelterKind == ShelterKind.OPEN) {
+            if (px.cloudWetBlend < 0.25 && data.postRainCoolTicks > 0 && data.shelterKind == ShelterKind.OPEN) {
                 double nightFade = sunGlareWave > 0.0 ? 1.0 : 0.35;
                 solarOffset -= 1.4 * nightFade * Mth.clamp(data.postRainCoolTicks / 2400.0, 0.0, 1.0);
             }
@@ -283,7 +427,7 @@ public final class TemperaturePhysics {
         }
         data.dbgSolar = solarOffset;
 
-        // 7. Altitude, Nether vertical gradient, Smooth 3-Zone Caves (Superflat safe!) & Frost Hollows
+        // 7. Altitude, Nether vertical gradient, Smooth 3-Zone Caves & Frost Hollows
         double altOffset = 0.0;
         double undergroundEffect = 0.0;
         double frostHollow = 0.0;
@@ -291,10 +435,12 @@ public final class TemperaturePhysics {
                 || data.shelterKind == ShelterKind.LARGE_HALL
                 || data.shelterKind == ShelterKind.CAVE;
         boolean undergroundCave = hasSky
-                && !level.canSeeSky(pos.above())
+                && level.isLoaded(pos.above()) && !level.canSeeSky(pos.above())
                 && data.cachedSurfaceYDiff >= 6
                 && enclosedShelter;
         data.cachedUndergroundZone = 0;
+
+        double surfaceOutdoorNow = bc.baseAmbientC() + seasonOffset + frontOffset + solarOffset;
 
         if (isNether) {
             if (y >= 128) altOffset = -5.5;
@@ -305,15 +451,13 @@ public final class TemperaturePhysics {
             }
             if (undergroundCave && !bc.specialCave()) {
                 double caveBlend = Mth.clamp(Math.max(data.cachedSurfaceYDiff / 14.0, (15.0 - data.cachedSkyLight) / 15.0), 0.0, 1.0);
-                // Smooth linear geothermal climb (14C mid-cave -> 23C near Y=-60, NO Y=-30 cliff!)
                 double caveBase = y >= 0 ? 14.0 : Mth.lerp(Mth.clamp(-y / 60.0, 0.0, 1.0), 14.0, 23.0);
-                double surfaceNow = bc.baseAmbientC() + seasonOffset + frontOffset + solarOffset;
-                undergroundEffect = (caveBase - surfaceNow) * (caveBlend * 0.90);
+                undergroundEffect = (caveBase - surfaceOutdoorNow) * (caveBlend * 0.90);
                 data.cachedUndergroundZone = caveBlend < 0.5 ? 1 : (y >= 0 ? 2 : 3);
             } else if (undergroundCave && bc.specialCave()) {
                 data.cachedUndergroundZone = y >= 0 ? 2 : 3;
             }
-            if (data.shelterKind == ShelterKind.OPEN && !globalRaining && sunGlareWave < -0.25) {
+            if (data.shelterKind == ShelterKind.OPEN && px.cloudWetBlend < 0.3 && sunGlareWave < -0.25) {
                 double hollowDepth = TemperatureRoomScanner.estimateFrostHollow(level, pos);
                 if (hollowDepth > 0.0) {
                     frostHollow = -3.8 * hollowDepth * Math.abs(sunGlareWave);
@@ -324,7 +468,7 @@ public final class TemperaturePhysics {
         data.dbgUnderground = undergroundEffect;
         data.dbgFrostHollow = frostHollow;
 
-        double rawOutdoorAmbient = bc.baseAmbientC() + seasonOffset + frontOffset + solarOffset + altOffset + undergroundEffect + frostHollow;
+        double rawOutdoorAmbient = surfaceOutdoorNow + altOffset + undergroundEffect + frostHollow;
         if (!data.outdoorAmbientSeeded || Math.abs(rawOutdoorAmbient - data.smoothedOutdoorAmbient) > 18.0) {
             data.smoothedOutdoorAmbient = rawOutdoorAmbient;
             data.outdoorAmbientSeeded = true;
@@ -333,7 +477,7 @@ public final class TemperaturePhysics {
         }
         double outdoorAmbient = data.smoothedOutdoorAmbient;
 
-        // 8. Wind estimation (directional leeward break, gusts, skylands, ships, Nether ice boats)
+        // 8. Wind estimation (real displacement speed fixes boats/ships/horses + canyon funneling!)
         double windFactor;
         if (isEnd) {
             double gust = 0.85 + 0.30 * Math.sin(fullDayTime / 140.0);
@@ -347,50 +491,53 @@ public final class TemperaturePhysics {
             if (!enclosedShelter && (y > 95 || bc.skylands())) windFactor += Mth.clamp((Math.max(y, 110) - 95) / 80.0, 0.0, 0.60);
             if ((localRaining || localSnowing) && data.shelterKind == ShelterKind.OPEN) windFactor += isStorm ? 0.60 : 0.28;
             if ((bc.oceanOrRiver() || bc.beach()) && !enclosedShelter) windFactor += 0.24;
+            if (!enclosedShelter && rx.canyonWindFactor > 0.0) windFactor += rx.canyonWindFactor;
             if (!enclosedShelter && (isStorm || y > 120 || bc.oceanOrRiver() || bc.skylands())) {
                 windFactor *= 0.85 + 0.30 * Math.sin(fullDayTime / 110.0 + (pos.getX() * 0.01));
             }
-            Entity vehicle = player.getVehicle();
-            if (vehicle != null && !enclosedShelter) {
-                double horizSpeed = Math.sqrt(vehicle.getDeltaMovement().horizontalDistanceSqr());
-                windFactor += Mth.clamp(horizSpeed * 1.45, 0.0, 1.15);
+            if (player.getVehicle() != null && !enclosedShelter) {
+                double vehSpd = Math.max(Math.sqrt(player.getVehicle().getDeltaMovement().horizontalDistanceSqr()), realDispSpeed);
+                windFactor += Mth.clamp(vehSpd * 1.45, 0.0, 1.15);
             }
-            if (player.isFallFlying()) windFactor += 1.25;
+            if (player.isFallFlying()) windFactor += 1.25 + Mth.clamp((y - 90.0) / 140.0, 0.0, 0.40);
             if (player.isAutoSpinAttack()) windFactor += 1.10;
         }
         if (!enclosedShelter && data.cachedWindbreakFactor > 0.0) {
             windFactor *= (1.0 - data.cachedWindbreakFactor);
         }
-        // Crouching behind a windbreak or indoors trims wind exposure!
         if (crouching && (data.cachedWindbreakFactor > 0.0 || enclosedShelter)) {
-            windFactor *= 0.72;
+            windFactor *= 0.68;
         }
         windFactor = Math.max(0.0, windFactor - data.armorWindBlock * (1.0 - data.cachedShelter));
         windFactor += data.cachedFanWind + data.cachedMobWind;
         data.lastWindFactor = inRealWater ? 0.0 : Mth.clamp(windFactor, 0.0, 2.0);
-        data.dbgWindKmh = data.lastWindFactor * 28.0;
+        data.dbgWindKmh = data.lastWindFactor * 26.5;
 
-        // 9. Thermal shock
+        // 9. Thermal shock — uses pure surface/biome temp (fixes fake wake-up/time-set/cave shocks!)
         boolean currentlyOnFire = player.isOnFire();
-        data.cachedBurningNow = currentlyOnFire || player.isInLava() || data.cachedLavaProx > 0.62;
+        // NEVER fake "on fire" flames when safely admiring lava behind a glass wall!
+        data.cachedBurningNow = currentlyOnFire || player.isInLava();
 
-        if (TemperatureConfig.COMMON.enableThermalShock.get() && data.graceTicks == 0 && data.loginTicks > 120) {
-            double jump = rawOutdoorAmbient - data.recentAmbientAvg;
-            if (Math.abs(jump) >= 24.0 && data.shelterKind == ShelterKind.OPEN && !inRealWater && data.shockTicks < 100) {
-                data.shockTicks = 560;
-                data.shockSign = jump < 0 ? -1 : 1;
-                String key = jump < 0 ? "thermal_shock_cold"
-                        : (data.acclimation < -0.25 ? "thermal_shock_hot_adapted" : "thermal_shock_hot");
-                TemperatureEffects.whisper(player, data, key, jump < 0 ? 0x74C8FF : 0xFF8C42, 1800, false, false);
-            }
-        }
-        if (data.loginTicks <= 40) {
-            data.recentAmbientAvg = rawOutdoorAmbient;
+        double shockRefAmbient = surfaceOutdoorNow + altOffset;
+        if (!px.recentAmbientSeeded || data.loginTicks <= 80 || px.postWakeQuietTicks > 0) {
+            data.recentAmbientAvg = shockRefAmbient;
+            px.recentAmbientSeeded = true;
         } else {
-            data.recentAmbientAvg += (rawOutdoorAmbient - data.recentAmbientAvg) * 0.0007;
+            if (TemperatureConfig.COMMON.enableThermalShock.get() && data.graceTicks == 0
+                    && data.shelterKind == ShelterKind.OPEN && !inRealWater && !undergroundCave && data.shockTicks < 100) {
+                double jump = shockRefAmbient - data.recentAmbientAvg;
+                if (Math.abs(jump) >= 24.0) {
+                    data.shockTicks = 560;
+                    data.shockSign = jump < 0 ? -1 : 1;
+                    String key = jump < 0 ? "thermal_shock_cold"
+                            : (data.acclimation < -0.25 ? "thermal_shock_hot_adapted" : "thermal_shock_hot");
+                    TemperatureEffects.whisper(player, data, key, jump < 0 ? 0x74C8FF : 0xFF8C42, 1800, false, false);
+                }
+            }
+            data.recentAmbientAvg += (shockRefAmbient - data.recentAmbientAvg) * 0.0007;
         }
 
-        // 10. Water immersion, hot spring soak, cauldrons, waterlogged feet & drying
+        // 10. Water immersion, hot springs, warm sauna cauldrons, sweat sheen & armor-aware drying
         if (inWater) {
             if (!data.wasInWater) {
                 if (currentlyOnFire || data.wasOnFire) {
@@ -427,7 +574,7 @@ public final class TemperaturePhysics {
                 if (data.hotSpringSoakTicks == 160 && gimmicks) {
                     data.shockTicks = 0; data.shockSign = 0;
                     data.afterdropTicks = 0;
-                    data.setComfort(1, 6000); // 5 min Spa comfort!
+                    data.setComfort(1, 6000);
                     TemperatureEffects.whisper(player, data, "spa_soak_complete", 0xF5D4A0, 3600, false, false);
                 }
                 if (TemperatureConfig.COMMON.enableParticles.get() && player.tickCount % 18 == 0) {
@@ -476,26 +623,34 @@ public final class TemperaturePhysics {
                     data.wetness = Math.min(0.45, data.wetness + 0.02 * dt);
                     TemperatureEffects.whisper(player, data, isStorm ? "blizzard_walk" : "falling_snow", 0xBCE0FF, 2200, false, false);
                 }
-                double sunDry = (!shaded && !globalRaining && sunGlareWave > 0.2 && !data.cachedHasRoof) ? 0.022 : 0.0;
+                double sunDry = (!shaded && px.cloudWetBlend < 0.35 && sunGlareWave > 0.2 && !data.cachedHasRoof) ? 0.022 : 0.0;
                 double fireDry = (data.rawStrongSum * 0.008) + (data.rawDomesticSum * 0.006) + (data.rawLavaSum * 0.014);
                 double humiditySlow = Mth.clamp(1.25 - data.dbgHumidityPct / 120.0, 0.45, 1.2);
-                double retentionMult = Mth.lerp(data.armorWetRetention, 1.25, 0.65);
+                double comfortDryBoost = 1.0 + Math.min(0.45, data.cachedComfortScore * 0.042);
+                double retentionMult = Mth.lerp(data.armorWetRetention, 1.12, 0.58);
                 double netherEvap = isNether ? 0.24 : (bc.desert() && sunGlareWave > 0.3 ? 0.045 : 0.0);
-                double drySpeed = (0.018 + sunDry + netherEvap + (data.cachedHomeHearth ? 0.022 : 0.0)
-                        + fireDry + data.cachedShelter * 0.012 + data.lastWindFactor * 0.014) * humiditySlow * retentionMult;
+                double drySpeed = (0.0145 + sunDry + netherEvap + (data.cachedHomeHearth ? 0.024 : 0.0)
+                        + fireDry + data.cachedShelter * 0.012 + data.lastWindFactor * 0.014)
+                        * humiditySlow * retentionMult * comfortDryBoost;
                 data.wetness = Math.max(0.0, data.wetness - drySpeed * dt);
+
+                // Subtle skin sweat sheen while actively sweating (never triggers Soggy Cardboard!)
+                if (px.sweatActiveHyst && data.wetness < SWEAT_SHEEN_CAP) {
+                    data.wetness = Math.min(SWEAT_SHEEN_CAP, data.wetness + 0.011 * dt);
+                }
             }
         }
 
-        // 11. Convective Room Air, Stack Effect, Thermal Lag, Night Flush & Workshop-Safe Stuffiness
+        // 11. Convective Room Air — insulation-weighted base + ADDITIVE passive wall mass & active watts!
         double shelter = Mth.clamp(data.cachedShelter * TemperatureConfig.COMMON.shelterStrength.get(), 0.0, 0.92);
         double roomHeatMult = TemperatureConfig.COMMON.roomHeatStrength.get();
+        double insulWeight = Mth.clamp(0.62 + data.cachedInsulationFactor * 0.24, 0.55, 0.88);
         double shelteredBase = isNether
-                ? Mth.lerp(shelter * 0.56, outdoorAmbient, 31.0)
+                ? Mth.lerp(shelter * 0.58, outdoorAmbient, 31.0)
                 : (isEnd ? Mth.lerp(shelter * 0.72, outdoorAmbient, 17.5)
                 : (undergroundCave && data.cachedUndergroundZone >= 2
                 ? outdoorAmbient
-                : Mth.lerp(shelter * 0.70, outdoorAmbient, 20.0)));
+                : Mth.lerp(Mth.clamp(shelter * insulWeight, 0.0, 0.86), outdoorAmbient, 20.0)));
 
         double leakPull = 0.0;
         double stuffyHeat = 0.0;
@@ -514,40 +669,39 @@ public final class TemperaturePhysics {
             }
         } else {
             double effectiveVent = Mth.clamp(
-                    data.cachedVentilation + (data.cachedChimneyFlue ? 0.58 : 0.0), 0.0, 1.0);
+                    (data.cachedVentilation + (data.cachedChimneyFlue ? 0.58 : 0.0)) * rx.crossVentMult, 0.0, 1.0);
             double stackMult = TemperatureConfig.COMMON.enableStackEffect.get()
                     ? (1.0 + data.cachedHighVentRatio * 0.95) : 1.0;
             double ventDump = Mth.clamp(effectiveVent * stackMult * 0.42, 0.0, 0.78);
             double seal = 1.0 - Mth.clamp(data.cachedOpeningLeak, 0.0, 1.0);
             double volScale = Math.sqrt(Math.max(8, data.cachedRoomVolume));
 
-            if (data.roomTotalWatts >= 0.5) {
-                double targetRoom = (data.roomTotalWatts / volScale)
-                        * 4.8 * data.cachedInsulationFactor
-                        * (0.45 + seal * 0.55)
-                        * (1.0 - ventDump)
-                        * roomHeatMult;
-                targetRoom = Mth.clamp(targetRoom, -12.0, 24.0);
-                double buildupRate = (0.055 + Math.min(0.08, Math.abs(data.roomTotalWatts) * 0.002)) * dt;
-                data.roomTempOffset += (targetRoom - data.roomTempOffset) * buildupRate;
-            } else if (data.roomTotalWatts < -0.5) {
-                double coldGoal = Mth.clamp((data.roomTotalWatts / volScale) * 4.5 - data.cachedColdWallBleed * 3.5, -12.0, -0.5);
-                data.roomTempOffset += (coldGoal - data.roomTempOffset) * (0.04 * dt);
+            // Passive wall mass / ice bleed / metal shed swing ALWAYS computed cleanly
+            double passiveGoal = 0.0;
+            if (outdoorAmbient < 12.0) {
+                passiveGoal = Mth.clamp((outdoorAmbient - 15.0) * 0.26 - data.cachedColdWallBleed * 4.2 - rx.metalWallRatio * 2.2, -11.0, 0.0);
+            } else if (outdoorAmbient > 27.0) {
+                double metalSolarOven = (hasSky && px.cloudWetBlend < 0.4 && sunGlareWave > 0.3) ? (rx.metalWallRatio * 3.8 * sunGlareWave) : 0.0;
+                passiveGoal = Mth.clamp((22.0 - outdoorAmbient) * 0.44 * (0.5 + data.cachedThermalMass * 0.75) + metalSolarOven, -7.5, 4.0);
             } else {
-                double goal;
-                if (outdoorAmbient < 12.0) {
-                    goal = Mth.clamp((outdoorAmbient - 15.0) * 0.32 - data.cachedColdWallBleed * 4.2, -11.0, 0.0);
-                } else if (outdoorAmbient > 27.0) {
-                    goal = Mth.clamp((22.0 - outdoorAmbient) * 0.46 * (0.5 + data.cachedThermalMass * 0.75), -7.5, 0.0);
-                } else {
-                    goal = -data.cachedColdWallBleed * 3.5;
-                }
-                double rate = ((outdoorAmbient < shelteredBase + data.roomTempOffset - 2.0 && effectiveVent > 0.45) ? 0.065 : 0.020) * dt;
-                data.roomTempOffset += (goal - data.roomTempOffset) * rate;
+                passiveGoal = -data.cachedColdWallBleed * 3.5;
             }
-            data.roomTempOffset = Mth.clamp(data.roomTempOffset, -12.0, 24.0);
 
-            // Decouple underground stone lag from surface day/night swings!
+            // Active convective watts ADD smoothly to passiveGoal (kills 2-torch Nether +9.5C cliff!)
+            double wattGoal = (data.roomTotalWatts / volScale)
+                    * 5.85 * data.cachedInsulationFactor
+                    * (0.45 + seal * 0.55)
+                    * (1.0 - ventDump)
+                    * roomHeatMult;
+            wattGoal = Mth.clamp(wattGoal, -12.0, 22.0);
+
+            double targetRoom = Mth.clamp(passiveGoal + wattGoal, -12.5, 24.5);
+            double rate = (0.045 + Math.min(0.08, Math.abs(data.roomTotalWatts) * 0.002)
+                    + (outdoorAmbient < shelteredBase + data.roomTempOffset - 2.0 && effectiveVent > 0.45 ? 0.025 : 0.0)) * dt;
+            data.roomTempOffset += (targetRoom - data.roomTempOffset) * rate;
+            data.roomTempOffset = Mth.clamp(data.roomTempOffset, -12.5, 24.5);
+
+            // Decouple underground stone lag from surface day/night swings
             if (TemperatureConfig.COMMON.enableThermalLag.get() && data.cachedThermalMass > 0.20 && !undergroundCave) {
                 double lagTarget = Mth.clamp((outdoorAmbient - 20.0) * 0.22 * data.cachedThermalMass, -4.0, 5.0);
                 data.roomThermalLag += (lagTarget - data.roomThermalLag) * (0.004 * dt);
@@ -555,15 +709,15 @@ public final class TemperaturePhysics {
                 data.roomThermalLag *= Math.pow(0.99, dt * 20.0);
             }
 
-            // Workshop & Cave-safe stuffiness: NEVER chokes CAVE, LARGE_HALL, Sauna, or >= 160 vol smelting halls!
+            // Smoke-only stuffiness (torches/candles/lamps excluded! Starter cabins stay cozy!)
             boolean stuffyRisk = data.shelterKind == ShelterKind.INDOORS
                     && data.cachedRoomVolume < 160
                     && !data.cachedSauna
-                    && data.roomTotalWatts >= 12.0
+                    && rx.smokeWatts >= STUFFY_SMOKE_WATTS_MIN
                     && effectiveVent < 0.68
                     && !data.cachedChimneyFlue;
             if (stuffyRisk) {
-                double wattPressure = Mth.clamp((data.roomTotalWatts - 10.0) / 28.0, 0.25, 1.0);
+                double wattPressure = Mth.clamp((rx.smokeWatts - 11.5) / 26.0, 0.25, 1.0);
                 double targetStuffy = Mth.clamp((1.0 - effectiveVent) * wattPressure * (12.0 / Math.max(12.0, volScale * 3.0)), 0.0, 1.0);
                 data.indoorHeatBuildup += (targetStuffy - data.indoorHeatBuildup) * (0.085 * dt);
                 if (data.indoorHeatBuildup > 0.72) {
@@ -593,7 +747,6 @@ public final class TemperaturePhysics {
                 stuffyHeat = (data.indoorHeatBuildup * data.indoorHeatBuildup) * 6.5 * roomHeatMult;
             }
 
-            // Catch 1-block open windows/trapdoors in cold storms too (>= 0.08)
             if (data.cachedOpeningLeak >= 0.08) {
                 double roomAirNow = shelteredBase + data.roomTempOffset + stuffyHeat;
                 double delta = outdoorAmbient - roomAirNow;
@@ -644,16 +797,17 @@ public final class TemperaturePhysics {
             data.saunaTicks = 0;
         }
 
-        // 13. Acclimatization drift
+        // 13. Acclimatization drift (FIXED: checks actual indoor air temp, not roomTempOffset > 4!)
         if (TemperatureConfig.COMMON.enableAcclimatization.get()) {
             double speedMult = TemperatureConfig.COMMON.acclimationSpeedMultiplier.get();
-            boolean exposed = !roomEnclosed || isNether || isEnd || data.roomTempOffset < -2.0 || data.roomTempOffset > 4.0;
+            double airExposed = roomEnclosed ? roomAirFinal : outdoorAmbient;
+            boolean exposed = !roomEnclosed || isNether || isEnd || airExposed < 10.0 || airExposed > 28.5;
             if (exposed && speedMult > 0.0) {
-                if (outdoorAmbient < 6.0) {
-                    double str = Mth.clamp((6.0 - outdoorAmbient) / 14.0, 0.35, 1.5);
+                if (airExposed < 6.0) {
+                    double str = Mth.clamp((6.0 - airExposed) / 14.0, 0.35, 1.5);
                     data.acclimation = Math.max(-1.0, data.acclimation - 0.000014 * str * speedMult);
-                } else if (outdoorAmbient > 27.5) {
-                    double str = Mth.clamp((outdoorAmbient - 27.5) / 14.0, 0.35, 1.5);
+                } else if (airExposed > 27.5) {
+                    double str = Mth.clamp((airExposed - 27.5) / 14.0, 0.35, 1.5);
                     data.acclimation = Math.min(1.0, data.acclimation + 0.000014 * str * speedMult);
                 } else {
                     data.acclimation += (0.0 - data.acclimation) * (0.0000025 * speedMult);
@@ -689,16 +843,15 @@ public final class TemperaturePhysics {
         if (data.cachedOnMagma && crouching) floorEffect = Math.min(floorEffect, 1.0);
         if (data.cachedOnMetalFloor) {
             if (shelteredAmbient < 8.0) floorEffect -= 1.2;
-            else if (hasSky && !globalRaining && !shaded && !data.cachedHasRoof && sunGlareWave > 0.35 && bc.baseAmbientC() > 24.0) {
+            else if (hasSky && px.cloudWetBlend < 0.3 && !shaded && !data.cachedHasRoof && sunGlareWave > 0.35 && bc.baseAmbientC() > 24.0) {
                 floorEffect += 2.0;
             }
         }
-        if (data.cachedOnSunBakedFloor && hasSky && !globalRaining && !shaded && !data.cachedHasRoof
+        if (data.cachedOnSunBakedFloor && hasSky && px.cloudWetBlend < 0.3 && !shaded && !data.cachedHasRoof
                 && dayTick >= 5500L && dayTick <= 10500L && bc.baseAmbientC() > 22.0) {
             floorEffect += 1.2;
         }
         if (floorEffect < 0.0 && data.hasLeatherOrWoolBoots) floorEffect *= 0.35;
-        // Contextual Frost Walker: protects feet on ice/snow floors only!
         boolean onIcyFloor = floorEffect <= -1.0 || data.cachedPowderSnowCauldron;
         if (onIcyFloor && data.frostWalkerLvlCached > 0) {
             floorEffect *= Math.max(0.25, 1.0 - data.frostWalkerLvlCached * 0.30);
@@ -706,7 +859,7 @@ public final class TemperaturePhysics {
         if (data.cachedPowderSnowCauldron && !data.hasInsulatedBoots) floorEffect -= 3.5;
         data.dbgFloorEffect = floorEffect;
 
-        // Dripstone/waterfall mist + Wet Sponge cooling + Mob auras + Animal/Villager warmth
+        // Dripstone/waterfall mist + Wet Sponge cooling + Mob auras + Animal/Villager/Sleeping Fox warmth
         double mistCool = 0.0;
         if ((data.cachedDripstoneCool || data.cachedWaterfallMist) && (shelteredAmbient > 22.0 || data.bodyTemp > 38.0)) {
             mistCool = data.cachedWaterfallMist ? -2.2 : -1.2;
@@ -715,14 +868,16 @@ public final class TemperaturePhysics {
             mistCool -= 1.5;
         }
         double animalWarmth = 0.0;
-        if (gimmicks && (data.cachedNearbyPets > 0 || data.cachedNearbyLivestock > 0 || data.cachedNearbyVillagers > 0) && shelteredAmbient < 18.0) {
-            animalWarmth = Math.min(2.8, data.cachedNearbyPets * 0.55 + data.cachedNearbyLivestock * 0.30 + data.cachedNearbyVillagers * 0.35);
+        if (gimmicks && (data.cachedNearbyPets > 0 || data.cachedNearbyLivestock > 0 || data.cachedNearbyVillagers > 0 || rx.nearSleepingFox)
+                && shelteredAmbient < 18.0) {
+            animalWarmth = Math.min(3.0, data.cachedNearbyPets * 0.55 + data.cachedNearbyLivestock * 0.30
+                    + data.cachedNearbyVillagers * 0.35 + (rx.nearSleepingFox ? 0.35 : 0.0));
         }
         data.dbgAnimalWarmth = animalWarmth;
         double mobEffect = data.cachedMobHeat - data.cachedMobCool;
         data.dbgMobEffect = mobEffect;
 
-        // 16. Direct waterTempC model (ZERO double-subtraction bug!) vs Air + Wind Chill + Heat Index
+        // 16. Water Temp Model (26.8C anchor, 1.42x, shallow wade 0.62x, Soul bubbles, exact telemetry!)
         double wcDelta = 0.0;
         double hiDelta = 0.0;
         double wetnessEffect = 0.0;
@@ -733,34 +888,46 @@ public final class TemperaturePhysics {
             double df = Mth.clamp(data.waterDepth / 22.0, 0.0, 1.0);
             double wTemp = Mth.lerp(df, bc.waterSurfaceC(), bc.waterDeepC());
             if (hasSky && data.waterDepth <= 4 && !data.aquiferWater) {
-                wTemp += sunGlareWave * (globalRaining ? 0.5 : 1.8);
+                wTemp += sunGlareWave * Mth.lerp(px.cloudWetBlend, 1.8, 0.5);
             }
             if (data.aquiferWater) {
                 wTemp = 9.0 - df * 1.0;
             }
             if (heatedBath) {
                 wTemp = Math.max(wTemp, 31.0);
-            } else if (data.hydroVentProx > 0.15) {
-                wTemp = Math.max(wTemp, Mth.lerp(data.hydroVentProx, 18.0, 24.0));
-                if (!TemperatureEffects.tryEasterEgg(player, data, "ee_ocean_campfire", 0x9AE8DF, 0.14, 14000)) {
-                    TemperatureEffects.whisper(player, data, "hydrothermal_vent", 0x8CE8DE, 2200, false, false);
+            } else {
+                if (data.hydroVentProx > 0.15) {
+                    wTemp = Math.max(wTemp, Mth.lerp(data.hydroVentProx, 18.0, 24.5));
+                    if (!TemperatureEffects.tryEasterEgg(player, data, "ee_ocean_campfire", 0x9AE8DF, 0.14, 14000)) {
+                        TemperatureEffects.whisper(player, data, "hydrothermal_vent", 0x8CE8DE, 2200, false, false);
+                    }
+                }
+                if (rx.soulBubbleProx > 0.15 && wTemp > 14.0) {
+                    // Option A: Soul Sand upward bubble jet refreshes/cools warm water!
+                    wTemp = Math.max(13.5, wTemp - 3.4 * rx.soulBubbleProx);
                 }
             }
             data.waterTempC = wTemp;
             data.dbgWaterTemp = wTemp;
 
-            if (wTemp < 24.0) {
-                // Water conducts cold far faster than air, attenuated by diving gear & Respiration
-                double waterColdGap = (24.0 - wTemp) * 1.18;
-                double diveCut = data.divingInsulation + Math.min(0.30, data.respirationLvlCached * 0.10);
-                diveCut = Mth.clamp(diveCut, 0.0, 0.78);
+            double wadeFactor = (data.waterDepth == 0) ? 0.62 : 1.0; // ankle/waist deep != fully submerged!
+            double reefCalmCut = 1.0 - rx.reefCalmFactor * 0.14;
+            if (wTemp < WATER_NEUTRAL_C) {
+                double waterColdGap = (WATER_NEUTRAL_C - wTemp) * WATER_CONDUCT_MULT * wadeFactor * reefCalmCut;
+                double diveCut = Mth.clamp(data.divingInsulation + Math.min(0.30, data.respirationLvlCached * 0.10), 0.0, 0.78);
                 double effectiveGap = waterColdGap * (1.0 - diveCut);
-                preArmorAir = 24.0 - effectiveGap;
-                wetnessEffect = -effectiveGap + (wTemp - 24.0);
+                preArmorAir = WATER_NEUTRAL_C - effectiveGap;
             } else {
-                preArmorAir = Math.min(28.0, wTemp);
-                wetnessEffect = heatedBath ? +6.0 : 0.0;
+                preArmorAir = heatedBath ? Math.min(26.2, wTemp - 4.8) : Math.min(27.5, wTemp);
             }
+
+            // Underwater magma block foot warmth + lava/soul/mob transfer
+            double magmaFloorUnderwater = rx.underwaterMagmaFloor > 0.0 ? (crouching ? 1.0 : 1.8) : 0.0;
+            preArmorAir += radLava * 0.35 - radSoulCool * 0.25 + mobEffect * 0.2 + magmaFloorUnderwater;
+
+            // Exact non-double-counted telemetry offset relative to comfort upper edge!
+            wetnessEffect = preArmorAir - COMFORT_HIGH_C;
+            px.dbgWaterDelta = wetnessEffect;
 
             if (data.waterDepth >= 10 && wTemp < 10.0) {
                 deepColdDive = true;
@@ -774,10 +941,10 @@ public final class TemperaturePhysics {
             data.dbgWindChillDelta = 0.0;
             data.dbgHeatIndexDelta = 0.0;
             data.dbgWetnessEffect = wetnessEffect;
-            preArmorAir += radLava * 0.35 + mobEffect * 0.2;
         } else {
             data.waterTempC = bc.waterSurfaceC();
             data.dbgWaterTemp = data.waterTempC;
+            px.dbgWaterDelta = 0.0;
             wcDelta = computeWindChillDelta(shelteredAmbient, data.dbgWindKmh);
             hiDelta = (isNether || isEnd) ? 0.0 : computeHeatIndexDelta(shelteredAmbient, data.dbgHumidityPct);
             data.dbgWindChillDelta = wcDelta;
@@ -786,19 +953,22 @@ public final class TemperaturePhysics {
             if (data.wetness > 0.01) {
                 double wetScale = data.wetness * TemperatureConfig.COMMON.wetnessStrength.get();
                 if (data.cachedInWaterCauldron) {
-                    wetnessEffect = shelteredAmbient > 22.0 ? -8.5 * wetScale : -4.5 * wetScale;
-                } else {
-                    double windBoost = 0.55 + data.lastWindFactor * 0.65;
-                    if (shelteredAmbient < 24.0) {
-                        double metalChill = data.armorMetalWetChill * data.lastWindFactor;
-                        wetnessEffect = -(7.8 + metalChill) * wetScale * windBoost * (1.0 - shelter * 0.55);
+                    if (heatedBath) {
+                        wetnessEffect = +3.2; // cozy sauna cauldron bath!
                     } else {
-                        double evap = (0.35 + dryness * 0.85) * (0.70 + data.lastWindFactor * 0.55);
-                        wetnessEffect = -9.5 * wetScale * evap;
+                        wetnessEffect = shelteredAmbient > 22.0 ? -8.5 * wetScale : -4.5 * wetScale;
                     }
+                } else {
+                    // Smooth continuous blend across 20..26C (kills the -3.8C desert cliff at 24.0C!)
+                    double windBoost = 0.55 + data.lastWindFactor * 0.65;
+                    double metalChill = data.armorMetalWetChill * data.lastWindFactor;
+                    double coldWet = -(7.8 + metalChill) * wetScale * windBoost * (1.0 - shelter * 0.52);
+                    double evap = (0.35 + dryness * 0.85) * (0.68 + data.lastWindFactor * 0.55);
+                    double hotEvap = -9.5 * wetScale * evap * (1.0 - shelter * 0.25);
+                    double blend = Mth.clamp((shelteredAmbient - 20.0) / 6.0, 0.0, 1.0);
+                    wetnessEffect = Mth.lerp(blend, coldWet, hotEvap);
                 }
             }
-            // Nether ice-boat breeze feels pleasantly relieving (never convection-oven lethal!)
             double netherBoatRelief = (isNether && player.getVehicle() != null && data.lastWindFactor > 0.5)
                     ? -Math.min(1.5, data.lastWindFactor * 0.9) : 0.0;
             data.dbgWetnessEffect = wetnessEffect;
@@ -806,8 +976,8 @@ public final class TemperaturePhysics {
                     + fanEffect + floorEffect + mistCool + animalWarmth + mobEffect + netherBoatRelief;
         }
 
-        // 17. Hearth, warming hands, huddle (solo pet parity!) & metabolic exertion
-        boolean hasRealCampfire = data.cachedCampfireProx > 0.18; // regular campfire ONLY (Soul cools!)
+        // 17. Hearth, warming hands, huddle, metabolic exertion & held items
+        boolean hasRealCampfire = data.cachedCampfireProx > 0.18;
         boolean hasDomesticWarmth = hasRealCampfire || data.cachedStoveProx > 0.18
                 || data.cachedFurnace || data.cachedSmoker || data.cachedBlazeBurner
                 || data.cachedSteamEngine || data.cachedHeatingCask;
@@ -820,6 +990,11 @@ public final class TemperaturePhysics {
         boolean warmingHandsNow = gimmicks
                 && (data.cachedCampfireProx > 0.36 || data.cachedStoveProx > 0.36)
                 && !inWater && stillOrCrouch;
+
+        // Post-blizzard rewarming afterdrop (rushing soaked straight from sub-zero storm to blazing fire!)
+        if (warmingHandsNow && data.wetness > 0.35 && outdoorAmbient < 0.0 && data.bodyTemp < 35.4 && data.afterdropTicks == 0) {
+            data.afterdropTicks = 80;
+        }
 
         if (warmingHandsNow) {
             data.warmingHandsTicks++;
@@ -842,12 +1017,12 @@ public final class TemperaturePhysics {
             data.warmingHandsTicks = 0;
         }
 
-        // Exertion heat (mining/combat/sprinting/Dolphin's Grace — riding excluded!)
         boolean isRiding = player.getVehicle() != null;
         double activityOffset = 0.0;
         if (TemperatureConfig.COMMON.enableExertionHeat.get()) {
             activityOffset = (!isRiding && player.isSprinting() ? 2.6 : 0.0)
                     + (player.swinging ? 1.4 : 0.0)
+                    + (inRealWater && player.isSwimming() ? 1.0 : 0.0)
                     + (inRealWater && player.hasEffect(MobEffects.DOLPHINS_GRACE) ? 1.6 : 0.0);
         }
         if (stillOrCrouch && (shaded || inVessel) && shelteredAmbient > 25.0) {
@@ -857,20 +1032,26 @@ public final class TemperaturePhysics {
         else if (data.residualWarmthTicks > 0 && shelteredAmbient < 16.0) activityOffset += 1.6;
         else if (data.residualCoolthTicks > 0 && shelteredAmbient > 26.0) activityOffset -= 1.8;
 
-        // Off-hand > Main-hand warmth (trading shield slot!), plus Soul cooling & Curios
-        double curiosThermal = inRealWater ? 0.0 : TemperatureCompat.getCuriosThermalBonus(player);
+        // Tiered Off-Hand > Main-Hand thermal items + Curios (Soul lanterns stay active underwater!)
+        double curiosThermal = TemperatureCompat.getCuriosThermalBonus(player);
+        if (inRealWater && curiosThermal > 0.0) curiosThermal *= 0.45;
+        ItemStack mainHand = player.getMainHandItem();
+        ItemStack offHand = player.getOffhandItem();
         double heldNet = Mth.clamp(
-                getHeldThermal(player.getMainHandItem(), false)
-                        + getHeldThermal(player.getOffhandItem(), true)
+                getHeldThermal(mainHand, false, inRealWater)
+                        + getHeldThermal(offHand, true, inRealWater)
                         + curiosThermal,
-                -2.6, 2.8);
-        // Shared handheld torch/lantern warmth from nearby SMP teammates (2.5 blocks)
+                -3.0, 3.2);
+        boolean soulHeldOrWorn = TemperatureCatalog.classifyItemTag(mainHand) == ItemTempTag.SOUL_COOL
+                || TemperatureCatalog.classifyItemTag(offHand) == ItemTempTag.SOUL_COOL
+                || curiosThermal < -0.1;
+
         if (!inRealWater && data.cachedNearbyPlayers > 0 && shelteredAmbient < 15.0) {
             AABB nearP = new AABB(pos).inflate(2.5);
             for (ServerPlayer other : level.getEntitiesOfClass(ServerPlayer.class, nearP, p -> p != player && !p.isSpectator())) {
                 if (TemperatureCatalog.classifyItemTag(other.getMainHandItem()) == ItemTempTag.POCKET_WARMER
                         || TemperatureCatalog.classifyItemTag(other.getOffhandItem()) == ItemTempTag.POCKET_WARMER) {
-                    heldNet = Math.min(2.8, heldNet + 1.1);
+                    heldNet = Math.min(3.2, heldNet + 1.1);
                     break;
                 }
             }
@@ -878,14 +1059,15 @@ public final class TemperaturePhysics {
         activityOffset += heldNet;
         data.dbgActivity = activityOffset;
 
-        // 18. Armor material & enchantment synergies
+        // 18. Armor material & enchantment synergies (independent sunHeatingActive flag!)
         double armorEffect = 0.0;
         double enchantEffect = 0.0;
         data.armorStatus = 0;
+        px.sunHeatingActive = false;
 
         if (TemperatureConfig.COMMON.enableArmorInsulation.get()) {
             if (inRealWater && data.hasDivingArmor) {
-                data.armorStatus = 8; // Diving suit insulated!
+                data.armorStatus = 8;
             } else if (data.hasCardboardArmor && data.wetness > 0.35 && preArmorAir < 18.0) {
                 armorEffect -= 1.4;
                 data.armorStatus = 7;
@@ -898,9 +1080,10 @@ public final class TemperaturePhysics {
 
             if (TemperatureConfig.COMMON.enableMetalSunHeat.get()
                     && data.armorMetalSunHeat > 0.05
-                    && hasSky && !globalRaining && !shaded && !data.cachedHasRoof
+                    && hasSky && px.cloudWetBlend < 0.35 && !shaded && !data.cachedHasRoof
                     && sunGlareWave > 0.30 && outdoorAmbient > 25.0) {
                 armorEffect += data.armorMetalSunHeat * sunGlareWave;
+                px.sunHeatingActive = true;
                 data.armorStatus = 2;
                 TemperatureEffects.whisper(player, data, "metal_sun_heat", 0xF0A862, 3000, false, false);
             }
@@ -931,7 +1114,6 @@ public final class TemperaturePhysics {
             if (data.enchantHeatShield > 0.05 && (isNether || preEnch > 25.5 || data.cachedLavaProx > 0.25)) {
                 enchantEffect -= Math.min(data.enchantHeatShield, Math.max(0.0, preEnch - 21.0));
             }
-            // Contextual Respiration: high-peak thin air comfort on land (underwater handled in waterTempC!)
             if (!inRealWater && y > 110 && data.respirationLvlCached > 0 && preEnch < 17.0) {
                 enchantEffect += Math.min(1.5, data.respirationLvlCached * 0.5);
             }
@@ -963,7 +1145,7 @@ public final class TemperaturePhysics {
         }
         data.dbgAlcoholFeel = alcoholFeel;
 
-        // 20. Hazards + Hard Campfire/Lava Rescue Floors (kills Cold Sweat #1 complaint!)
+        // 20. Hazards + Hard Rescue Floors (occlusion/glass-aware, reconciled telemetry!)
         double hazardOffset = 0.0;
         double hazardSpeed = 1.0;
         boolean directHazardTouch = player.isInLava() || currentlyOnFire || (player.isInPowderSnow && !data.hasInsulatedBoots);
@@ -998,31 +1180,38 @@ public final class TemperaturePhysics {
         }
         data.dbgHazardOffset = hazardOffset;
 
-        double perceivedAmbient = roughAir + acclimEffect + alcoholFeel + hazardOffset;
-        if (!inRealWater && data.cachedCampfireProx > 0.45 && perceivedAmbient < 15.0) {
-            perceivedAmbient = 15.0; // Hugging a lit campfire ALWAYS rescues you!
+        double rawPerceived = roughAir + acclimEffect + alcoholFeel + hazardOffset;
+        double perceivedAmbient = rawPerceived;
+
+        if (!inRealWater && (data.cachedCampfireProx > 0.45 || data.cachedStoveProx > 0.45) && perceivedAmbient < 15.8) {
+            perceivedAmbient = 15.8; // Hugging a lit campfire/stove ALWAYS rescues you!
         }
         if (!player.isInLava() && data.cachedLavaProx > 0.30) {
-            double lavaFloor = Mth.lerp(Mth.clamp((data.cachedLavaProx - 0.30) / 0.55, 0.0, 1.0), 38.0, 54.0);
+            double maxLavaFloor = rx.lavaBehindGlass ? 27.5 : 52.0;
+            double lavaFloor = Mth.lerp(Mth.clamp((data.cachedLavaProx - 0.30) / 0.55, 0.0, 1.0),
+                    rx.lavaBehindGlass ? 20.0 : 37.5, maxLavaFloor);
             if (perceivedAmbient < lavaFloor) perceivedAmbient = lavaFloor;
         }
         if (!Double.isFinite(perceivedAmbient)) perceivedAmbient = 20.0;
+        px.dbgRescueDelta = perceivedAmbient - rawPerceived;
         data.dbgPerceivedAmbient = perceivedAmbient;
 
-        // 21. Core Temperature Target Curve
-        double heatCurveMult = TemperatureConfig.COMMON.heatCurveStrength.get() * preset.heatCurveScale;
+        // 21. Core Temperature Target Curve (natural decimal math + symmetric preset scaling!)
+        double presetCurve = preset.heatCurveScale;
+        double heatCurveMult = TemperatureConfig.COMMON.heatCurveStrength.get() * presetCurve;
         double rawTarget;
         if (perceivedAmbient >= COMFORT_LOW_C && perceivedAmbient <= COMFORT_HIGH_C) {
             rawTarget = Mth.lerp((perceivedAmbient - COMFORT_LOW_C) / (COMFORT_HIGH_C - COMFORT_LOW_C), 36.6, 37.4);
         } else if (perceivedAmbient < COMFORT_LOW_C) {
-            rawTarget = 36.6 - Math.pow((COMFORT_LOW_C - perceivedAmbient) / 4.2, 1.22);
+            rawTarget = 36.6 - Math.pow((COMFORT_LOW_C - perceivedAmbient) / COLD_DIVISOR, COLD_EXPONENT) * presetCurve;
         } else {
-            rawTarget = 37.4 + Math.pow((perceivedAmbient - COMFORT_HIGH_C) / 4.3, 1.18) * heatCurveMult;
+            rawTarget = 37.4 + Math.pow((perceivedAmbient - COMFORT_HIGH_C) / HEAT_DIVISOR, HEAT_EXPONENT) * heatCurveMult;
         }
         double armorStab = Mth.clamp(data.armorColdBonus * 0.015, 0.0, 0.12);
         double targetCore = Mth.lerp(armorStab, rawTarget, TemperatureState.NEUTRAL_C);
         if (hasSky && !undergroundCave) {
-            targetCore += Math.sin(((dayTick - 3000L) / 24000.0) * Math.PI * 2.0) * 0.22;
+            // Subtle authentic circadian wave: lowest ~4:30 AM (22500), highest ~4:30 PM (10500)
+            targetCore += -0.08 + Math.sin(((dayTick - 4500L) / 24000.0) * Math.PI * 2.0) * 0.28;
         }
 
         double thirstRatio = TemperatureCompat.pollThirstRatioAndDrinkCheck(player, data, inRain);
@@ -1034,7 +1223,6 @@ public final class TemperaturePhysics {
             TemperatureEffects.whisper(player, data, "conduit_steady", 0x76E4E8, 3600, false, false);
         }
 
-        // Freshly cooked hot meal gives cold-only cushion (never overheats!)
         if (data.mealTicks > 0 && targetCore < 37.5) {
             targetCore += data.hotMealFresh ? 0.90 : 0.55;
         }
@@ -1066,7 +1254,7 @@ public final class TemperaturePhysics {
             data.comfortType = 0;
         }
 
-        // Sauna / Steam drying buffer: gently softens rapid overheating while steaming off
+        // Sauna / Steam drying buffer (kept strictly separate from CF_SAUNA outdoor badge!)
         boolean saunaDryingBuffer = !inRealWater && data.wetness > 0.30
                 && (data.cachedSauna || radStrong >= 3.0 || radDom >= 3.0)
                 && data.bodyTemp < 39.2 && targetCore > 37.6;
@@ -1079,13 +1267,21 @@ public final class TemperaturePhysics {
         if (!Double.isFinite(targetCore)) targetCore = TemperatureState.NEUTRAL_C;
         data.targetTemp = targetCore;
 
-        // 22. Thermal Inertia — 2.2x FASTER RECOVERY toward comfort!
+        // 22. Thermal Inertia — gentler mild drift, snappy danger, 2.25x recovery toward comfort!
         double diff = targetCore - data.bodyTemp;
-        double baseRate = (data.bodyTemp >= 36.0 && data.bodyTemp <= 37.8)
-                ? 0.068 + Math.min(0.085, Math.abs(diff) * 0.020)
-                : 0.052 + Math.min(0.082, Math.abs(diff) * 0.017);
+        double baseRate;
+        if (Math.abs(diff) < 1.8 && data.bodyTemp >= 35.8 && data.bodyTemp <= 38.0) {
+            baseRate = 0.038 + Math.abs(diff) * 0.019;
+        } else if (data.bodyTemp >= 36.0 && data.bodyTemp <= 37.8) {
+            baseRate = 0.062 + Math.min(0.085, Math.abs(diff) * 0.020);
+        } else {
+            baseRate = 0.052 + Math.min(0.082, Math.abs(diff) * 0.017);
+        }
 
-        if ((data.bodyTemp < 36.4 && diff > 0) || (data.bodyTemp > 37.6 && diff < 0)) baseRate *= 2.20;
+        double comfortRecBoost = 1.0 + Math.min(0.45, data.cachedComfortScore * 0.042);
+        if ((data.bodyTemp < 36.4 && diff > 0) || (data.bodyTemp > 37.6 && diff < 0)) {
+            baseRate *= 2.25 * (diff > 0 && roomEnclosed ? comfortRecBoost : 1.0);
+        }
         if (warmingHandsNow && diff > 0) baseRate *= (huddle ? 1.65 : 1.35);
         if (inRealWater && !heatedBath && diff < 0) baseRate *= (1.90 * (1.0 - data.divingInsulation * 0.45));
         if (starving && diff < 0) baseRate *= 1.25;
@@ -1121,9 +1317,12 @@ public final class TemperaturePhysics {
         data.bodyTemp = nextTemp;
         data.ratePerSec = (data.bodyTemp - oldTemp) / dt;
 
-        // 23. 3-Stage Soft Escalation Ramp (10/15/20s by preset!)
+        // 23. 3-Stage Soft Escalation Ramp (PAUSED/DECAYS during graceTicks > 0!)
         int rampTicks = preset.rampSeconds * 20;
-        if (data.bodyTemp < 34.0) {
+        if (data.graceTicks > 0) {
+            data.coldEscalationTicks = Math.max(0, data.coldEscalationTicks - 2);
+            data.heatEscalationTicks = Math.max(0, data.heatEscalationTicks - 2);
+        } else if (data.bodyTemp < 34.0) {
             data.coldEscalationTicks = Math.min(rampTicks + 100, data.coldEscalationTicks + 1);
             data.heatEscalationTicks = Math.max(0, data.heatEscalationTicks - 4);
         } else if (data.bodyTemp >= 40.0) {
@@ -1158,11 +1357,27 @@ public final class TemperaturePhysics {
             }
         }
 
-        // 24. Physiological thresholds, Hints, Clutch Second Wind & Valheim Rested Charging
+        // 24. Physiological hysteresis, Hints, Second Wind & damp-pause Valheim Rested charging
         TemperatureState curState = TemperatureState.fromCelsius(data.bodyTemp);
-        double sweatThreshold = (data.acclimation > 0.35) ? 38.85 : 39.2;
-        boolean shivNow = curState.isActivelyShivering();
-        boolean sweatNow = data.bodyTemp >= sweatThreshold && !curState.isAnhidrotic();
+        double sweatEnter = (data.acclimation > 0.35) ? SWEAT_ENTER_ADAPT_C : SWEAT_ENTER_C;
+        if (curState == TemperatureState.SEVERE_HYPOTHERMIA || curState == TemperatureState.CRITICAL_HYPOTHERMIA) {
+            px.shiverActiveHyst = false;
+        } else if (data.bodyTemp < SHIVER_ENTER_C) {
+            px.shiverActiveHyst = true;
+        } else if (data.bodyTemp > SHIVER_EXIT_C) {
+            px.shiverActiveHyst = false;
+        }
+
+        if (curState.isAnhidrotic()) {
+            px.sweatActiveHyst = false;
+        } else if (data.bodyTemp >= sweatEnter) {
+            px.sweatActiveHyst = true;
+        } else if (data.bodyTemp < SWEAT_EXIT_C) {
+            px.sweatActiveHyst = false;
+        }
+
+        boolean shivNow = px.shiverActiveHyst;
+        boolean sweatNow = px.sweatActiveHyst;
         boolean anhidNow = curState.isAnhidrotic();
 
         if (shivNow && !data.prevShivering) {
@@ -1191,8 +1406,9 @@ public final class TemperaturePhysics {
         data.prevSweating = sweatNow;
         data.prevAnhidrotic = anhidNow;
 
+        // Suppress cold hunger drain by strong domestic heat too (furnace/stove/blaze burner!)
         data.warmingSuppressesDrain = warmingHandsNow
-                || ((radStrong >= 4.0 || radLava >= 4.0) && data.bodyTemp < 36.2);
+                || ((radStrong >= 4.0 || radDom >= 4.0 || radLava >= 4.0) && data.bodyTemp < 36.2);
 
         if (data.cachedBurningNow || player.isInLava() || curState.isAnhidrotic()
                 || curState == TemperatureState.CRITICAL_HYPOTHERMIA
@@ -1208,25 +1424,24 @@ public final class TemperaturePhysics {
         if (data.bodyTemp < 35.8) data.hadColdStress = true;
         if (data.bodyTemp > 38.2) data.hadHeatStress = true;
 
-        // Clutch comeback reward: Second Wind!
         if (data.hadSevereStress && data.bodyTemp >= 36.5 && data.bodyTemp <= 37.4 && !data.cachedBurningNow) {
             data.hadSevereStress = false;
             if (TemperatureConfig.COMMON.enableComfortRewards.get()) {
-                data.secondWindTicks = 400; // 20s!
+                data.secondWindTicks = 400;
                 playSound(level, pos, SoundEvents.PLAYER_LEVELUP, 0.20f, 1.35f);
                 TemperatureEffects.whisper(player, data, "second_wind", 0x8CE8B8, 2400, false, false);
             }
         }
 
-        // Valheim-style Home Comfort -> Portable Rested buff!
+        // Valheim-style Home Comfort -> Portable Rested buff (damp-pause instead of wiping progress!)
         boolean stuffyBlock = data.indoorHeatBuildup > 0.60;
-        boolean canChargeRested = TemperatureConfig.COMMON.enableComfortRested.get()
+        boolean baseHomeOk = TemperatureConfig.COMMON.enableComfortRested.get()
                 && (data.shelterKind == ShelterKind.INDOORS || data.shelterKind == ShelterKind.LARGE_HALL)
                 && data.cachedRoomVolume >= 12
                 && data.cachedComfortScore >= 1
-                && !stuffyBlock && !data.cachedBurningNow && data.wetness <= 0.25
+                && !stuffyBlock && !data.cachedBurningNow
                 && data.bodyTemp >= 35.8 && data.bodyTemp <= 37.9;
-        if (canChargeRested) {
+        if (baseHomeOk && data.wetness <= 0.25) {
             int baseCharge = (localRaining || isStorm) ? 160 : 300;
             if (data.cachedJukeboxPlaying) baseCharge = (int) (baseCharge * 0.65);
             data.comfortChargeTarget = Math.max(80, baseCharge);
@@ -1245,6 +1460,8 @@ public final class TemperaturePhysics {
                     }
                 }
             }
+        } else if (baseHomeOk && data.wetness <= 0.42 && hasDomesticWarmth) {
+            // Pause gently while drying off indoors near a hearth!
         } else {
             data.comfortChargeTicks = Math.max(0, data.comfortChargeTicks - 2);
         }
@@ -1298,27 +1515,28 @@ public final class TemperaturePhysics {
             }
         }
 
-        // Soul AC Easter Egg in Nether
         if (isNether && radSoulCool >= 3.0) {
             TemperatureEffects.tryEasterEgg(player, data, "ee_nether_ac", 0x7CE8FF, 0.14, 14000);
+        } else if (radSoulCool >= 2.0 && !inRealWater) {
+            TemperatureEffects.whisper(player, data, "soul_flame", 0x6CE4FF, 2600, false, false);
         }
 
-        // Cause Flags Bitmask (for diegetic color-blind-safe micro-badges & avatar animations!)
+        // Cause Flags Bitmask (FIXED: CF_SOUL_COOL precedence, CF_SAUNA outdoor leak, sunHeatingActive!)
         int cf = 0;
         if (!inRealWater && data.wetness > 0.22 && shelteredAmbient < 18.0) cf |= CF_WET_CHILL;
         if (!inRealWater && data.dbgWindChillDelta <= -2.0) cf |= CF_WIND_CHILL;
-        if (data.armorStatus == 2) cf |= CF_SUN_ARMOR;
+        if (px.sunHeatingActive) cf |= CF_SUN_ARMOR;
         if (deepColdDive) cf |= CF_DEEP_DIVE;
         if (inRealWater && data.aquiferWater) cf |= CF_AQUIFER;
         if (inRealWater && data.hydroVentProx > 0.15) cf |= CF_HYDRO_VENT;
-        if (data.cachedSauna || saunaDryingBuffer) cf |= CF_SAUNA;
+        if (data.cachedSauna) cf |= CF_SAUNA;
         if (inRealWater && data.hasDivingArmor) cf |= CF_DIVING_INSUL;
         if (data.residualWarmthTicks > 0) cf |= CF_RESIDUAL_WARM;
         else if (data.residualCoolthTicks > 0) cf |= CF_RESIDUAL_COOL;
         if (data.mealTicks > 0 && data.hotMealFresh) cf |= CF_HOT_MEAL_FRESH;
         if (data.adrenalineTicks > 0) cf |= CF_ADRENALINE;
         if (data.cachedStormHearth) cf |= CF_STORM_HEARTH;
-        if (radSoulCool >= 1.5 || heldNet <= -1.2 && (data.cachedSoulProx > 0.1 || TemperatureCatalog.classifyItemTag(player.getOffhandItem()) == ItemTempTag.SOUL_COOL)) cf |= CF_SOUL_COOL;
+        if (radSoulCool >= 1.5 || soulHeldOrWorn || (inRealWater && rx.soulBubbleProx > 0.25)) cf |= CF_SOUL_COOL;
         if (data.secondWindTicks > 0 || data.rainReliefTicks > 0) cf |= CF_SECOND_WIND;
         if (data.escalationStage >= 4) cf |= CF_APPETITE_LOSS;
         if ((data.escalationStage == 2 || data.escalationStage == 3) && data.adrenalineTicks == 0) cf |= CF_STIFF_FINGERS;
@@ -1326,14 +1544,16 @@ public final class TemperaturePhysics {
         if (data.restedTicks > 0) cf |= CF_RESTED;
         data.causeFlags = cf;
 
-        boolean holdingFishingRod = TemperatureCatalog.isFishingRodItem(player.getMainHandItem())
-                || TemperatureCatalog.isFishingRodItem(player.getOffhandItem());
-        boolean holdingBed = player.getMainHandItem().is(ItemTags.BEDS)
-                || player.getOffhandItem().is(ItemTags.BEDS);
-        contextualWhispers(player, data, bc, isNether, isEnd, hasSky, localRaining, localSnowing, isStorm,
-                inWater, inVessel, sunGlareWave, dayTick, outdoorAmbient, y, stillOrCrouch, hasRealCampfire, holdingBed);
+        boolean holdingFishingRod = TemperatureCatalog.isFishingRodItem(mainHand)
+                || TemperatureCatalog.isFishingRodItem(offHand);
+        boolean holdingBed = mainHand.is(ItemTags.BEDS) || offHand.is(ItemTags.BEDS);
 
-        data.scenarioKey = resolveScenarioKey(player, data, bc, inWater, inRealWater, heatedBath, inRain, inSnow,
+        if (!warmingHandsNow && !heatedBath && !data.cachedSauna && px.postWakeQuietTicks == 0) {
+            contextualWhispers(player, data, rx, bc, isNether, isEnd, hasSky, localRaining, localSnowing, isStorm,
+                    inWater, inVessel, sunGlareWave, dayTick, outdoorAmbient, y, stillOrCrouch, hasRealCampfire, holdingBed);
+        }
+
+        data.scenarioKey = resolveScenarioKey(player, data, rx, bc, inWater, inRealWater, heatedBath, inRain, inSnow,
                 localRaining, localSnowing, isStorm, isNether, isEnd, dayTick, sunGlareWave, outdoorAmbient, y,
                 heldNet, rainyHearth, snowyHearth, warmingHandsNow, hasRealCampfire, radSoulCool,
                 leakPull, huddle, holdingFishingRod, deepColdDive, frontOffset, shaded);
@@ -1342,7 +1562,7 @@ public final class TemperaturePhysics {
         data.effectHintKey = computeEffectHintKey(player, data, curState);
         data.wasOnFire = currentlyOnFire;
 
-        // Sparse ambient particles (breath vapor incl. cold caves!, sweat stops in anhidrosis, steam, ice sparks)
+        // Sparse ambient particles (breath vapor, sweat stops in anhidrosis, steam, ice sparks)
         if (TemperatureConfig.COMMON.enableParticles.get()) {
             boolean coldAirBreath = ((undergroundCave ? shelteredAmbient : outdoorAmbient) < 5.0)
                     && !inWater && !isNether && data.shelterKind != ShelterKind.INDOORS;
@@ -1402,7 +1622,6 @@ public final class TemperaturePhysics {
             String id = BuiltInRegistries.ITEM.getKey(st.getItem()).toString().toLowerCase(Locale.ROOT);
             double w = weights[i];
 
-            // Dyed leather albedo (white reflects slight sun, black absorbs slight sun)
             DyedItemColor dyed = st.get(DataComponents.DYED_COLOR);
             if (dyed != null) {
                 int rgb = dyed.rgb();
@@ -1412,7 +1631,6 @@ public final class TemperaturePhysics {
                 else if (lum < 0.20) albedo += 0.35;
             }
 
-            // Create diving gear & cardboard BEFORE ArmorItem check!
             if (TemperatureCompat.isCreateLoaded() && id.startsWith("create:")) {
                 if (TemperatureCatalog.isCreateDivingId(id)) {
                     anyDiving = true;
@@ -1436,7 +1654,6 @@ public final class TemperaturePhysics {
                 }
             }
 
-            // Starcatcher sun hats
             if (TemperatureCompat.isStarcatcherLoaded() && id.startsWith("starcatcher:")
                     && id.contains("fisherman") && id.contains("hat")) {
                 sunShade += 2.2;
@@ -1497,7 +1714,7 @@ public final class TemperaturePhysics {
                 metal += 0.38 * w;
                 metalWetChill += 0.45 * w;
             } else if (armor.getMaterial().is(ArmorMaterials.CHAIN)) {
-                windBlock += 0.02 * w; // breezy chain links!
+                windBlock += 0.02 * w;
                 metal += 0.25 * w;
                 metalWetChill += 0.30 * w;
             }
@@ -1530,7 +1747,7 @@ public final class TemperaturePhysics {
 
     // ==================== WHISPERS & EASTER EGGS ====================
 
-    private static void contextualWhispers(ServerPlayer player, PlayerTempData data,
+    private static void contextualWhispers(ServerPlayer player, PlayerTempData data, RoomExtra rx,
                                            BiomeClimate bc, boolean isNether, boolean isEnd, boolean hasSky,
                                            boolean localRaining, boolean localSnowing, boolean isStorm,
                                            boolean inWater, boolean inVessel, double sunWave, long dayTick,
@@ -1556,13 +1773,13 @@ public final class TemperaturePhysics {
         }
         if (data.cachedFanKind == 1) TemperatureEffects.whisper(player, data, "create_fan_hot", 0xFF9844, 2400, false, false);
         else if (data.cachedFanKind == 3) TemperatureEffects.whisper(player, data, "create_fan_ice", 0x8CE0FF, 2400, false, false);
-        else if (data.cachedFanKind == 2) TemperatureEffects.whisper(player, data, "create_fan_mist", 0x7ADCF0, 2400, false, false);
+        else if (data.cachedFanKind == 2) TemperatureEffects.whisper(player, data, "create_fan_mist", rx.steamFanMist ? 0xF5D8B8 : 0x7ADCF0, 2400, false, false);
         else if (data.cachedFanKind == 5) TemperatureEffects.whisper(player, data, "create_fan_soul", 0x74E4FF, 2400, false, false);
 
         if (data.cachedAmethystGeode && data.shelterKind == ShelterKind.CAVE) {
             TemperatureEffects.whisper(player, data, "amethyst_geode", 0xD2AEFF, 3800, false, false);
         }
-        if (data.cachedLavaProx > 0.28) {
+        if (data.cachedLavaProx > 0.28 && !rx.lavaBehindGlass) {
             if (isNether && TemperatureEffects.tryEasterEgg(player, data, "ee_cast_it", 0xFF8C38, 0.10, 14000)) return;
             TemperatureEffects.whisperVariant(player, data, "lava_heat", "lava_heat_2", 0xFF9638, 2200);
             return;
@@ -1618,9 +1835,9 @@ public final class TemperaturePhysics {
         }
     }
 
-    // ==================== SCENARIO KEY RESOLVER ====================
+    // ==================== SCENARIO KEY RESOLVER (FIXED COLD_SNAP + PRIORITY SHADOWING!) ====================
 
-    private static String resolveScenarioKey(ServerPlayer player, PlayerTempData data,
+    private static String resolveScenarioKey(ServerPlayer player, PlayerTempData data, RoomExtra rx,
                                                BiomeClimate bc, boolean inWater, boolean inRealWater,
                                                boolean heatedBath, boolean inRain, boolean inSnow,
                                                boolean localRaining, boolean localSnowing, boolean isStorm,
@@ -1635,19 +1852,20 @@ public final class TemperaturePhysics {
         if (player.isInLava()) return "in_lava";
         if (player.isOnFire()) return "on_fire";
         if (player.isInPowderSnow) return data.hasInsulatedBoots ? "snow_boots" : "powder_snow";
-        if (data.cachedLavaProx > 0.65) return "scorching_lava";
-        if (data.cachedLavaProx > 0.35) return "lava_heat";
+        if (data.cachedLavaProx > 0.65 && !rx.lavaBehindGlass) return "scorching_lava";
+        if (data.cachedLavaProx > 0.35 && !rx.lavaBehindGlass) return "lava_heat";
         if (data.cachedLavaProx > 0.18) return "lava_glow";
         if (data.cachedOpenFireProx > 0.28) return data.shelterKind == ShelterKind.TREE_SHADE ? "wildfire_heat" : "open_flame";
         if (data.cachedFanKind == 1) return "blaze_fan";
         if (data.cachedFanKind == 3) return "ice_fan";
-        if (data.cachedFanKind == 2) return "water_fan";
+        if (data.cachedFanKind == 2) return rx.steamFanMist ? "sauna_room" : "water_fan";
         if (data.cachedFanKind == 5) return "soul_fan";
         if (data.cachedSauna) return "sauna_room";
         if (heatedBath) return bc.hotSprings() ? "hot_spring" : "warm_bath";
         if (data.cachedInWaterCauldron) return "cauldron_dip";
         if (inRealWater) {
             if (data.hydroVentProx > 0.15) return "hydrothermal_vent";
+            if (rx.soulBubbleProx > 0.25) return "soul_ac";
             if (data.aquiferWater) return "flooded_cave";
             if (bc.warmRiver()) return "warm_river";
             if (data.waterDepth >= 22 && data.waterTempC < 10.0) return "abyssal_dive";
@@ -1665,7 +1883,7 @@ public final class TemperaturePhysics {
         if (snowyHearth) return data.indoorHeatBuildup > 0.72 ? "warm_snowy_cabin" : "snowy_hearth";
         if (data.adrenalineTicks > 0) return "adrenaline_rush";
         if (data.secondWindTicks > 0) return "second_wind";
-        if (data.wetness > 0.18) {
+        if (data.wetness > 0.20) {
             if (isNether || hasRealCampfire || data.cachedStoveProx > 0.25) return "steam_drying";
             if (inRain) return isStorm ? "soaked_storm" : (outdoorAmbient < 14.0 ? "chilled_rain" : "warm_rain_walk");
             if (data.shelterKind != ShelterKind.INDOORS && data.shelterKind != ShelterKind.LARGE_HALL) {
@@ -1708,27 +1926,12 @@ public final class TemperaturePhysics {
         }
         if (data.rawMildSum > 2.5) return data.cachedCandle ? "candle_glow" : "torchlit_room";
         if (data.rawColdSum > 2.5) return data.cachedIceCrate ? "ice_crate" : "near_ice";
-        if (data.residualWarmthTicks > 0) return "residual_warmth";
-        if (data.residualCoolthTicks > 0) return "residual_coolth";
-        if (data.bedWarmthTicks > 0) return "bed_warmth";
-        if (data.mealTicks > 0 && data.hotMealFresh) return "hot_meal_fresh";
-        if (data.foodBuffTicks > 0) {
-            return switch (data.foodBuffKind) {
-                case 1 -> "hot_meal";
-                case 2 -> "cool_drink";
-                case 4 -> "spicy_kick";
-                case 5 -> "spicy_sweat";
-                default -> "mild_day";
-            };
-        }
         if (holdingFishingRod) {
             if (isNether) return "lava_fishing";
             if (isEnd) return "void_fishing";
             if (bc.frozenOcean() || bc.glacial() || outdoorAmbient < 2.0) return "ice_fishing";
             if (bc.beach() || bc.oceanOrRiver()) return "quiet_fishing";
         }
-        if (heldNet <= -1.2 && data.bodyTemp > 37.3) return "chilled_pack";
-        if (heldNet >= 1.2 && (outdoorAmbient < 14.0 || y < 48)) return "torch_warmth";
         if (player.isFallFlying()) return y > 110 ? "sky_wind_chill" : "gliding_breeze";
         if (inSnow) return isStorm ? "blizzard" : "falling_snow";
         if (data.shelterKind == ShelterKind.TREE_SHADE) return bc.cherry() ? "cherry_shade" : (bc.acacia() ? "acacia_shade" : "tree_shade");
@@ -1789,8 +1992,28 @@ public final class TemperaturePhysics {
         if (data.dbgFrostHollow < -1.2) return "frost_hollow";
         if (isStorm) return "storm_gale";
         if (localRaining) return outdoorAmbient < 12.0 ? "cold_rain" : "mild_rain";
-        if (frontOffset >= 2.3) return "heatwave";
-        if (frontOffset <= -2.3) return "cold_snap";
+
+        // Long-duration subtle buffs now sit BELOW active storms/biomes/caves/hazards (fixes priority shadowing!)
+        if (heldNet <= -1.2 && data.bodyTemp > 37.3) return "chilled_pack";
+        if (heldNet >= 1.2 && (outdoorAmbient < 14.0 || y < 48)) return "torch_warmth";
+        if (data.residualWarmthTicks > 0) return "residual_warmth";
+        if (data.residualCoolthTicks > 0) return "residual_coolth";
+        if (data.bedWarmthTicks > 0) return "bed_warmth";
+        if (data.mealTicks > 0 && data.hotMealFresh) return "hot_meal_fresh";
+        if (data.foodBuffTicks > 0) {
+            return switch (data.foodBuffKind) {
+                case 1 -> "hot_meal";
+                case 2 -> "cool_drink";
+                case 4 -> "spicy_kick";
+                case 5 -> "spicy_sweat";
+                default -> "mild_day";
+            };
+        }
+
+        // FIXED: Strict ambient sanity gates on weather fronts so sunny 20C plains never reads "Cold Snap"!
+        if (frontOffset >= 2.5 && outdoorAmbient >= 27.0) return "heatwave";
+        if (frontOffset <= -2.5 && outdoorAmbient < 10.0) return "cold_snap";
+
         if (outdoorAmbient < -1.0) return "frosty_air";
         if (outdoorAmbient < 9.0) return dayTick < 2000L ? "hoarfrost_dawn" : "chilly_day";
         if (outdoorAmbient > 28.0) return dayTick >= 4500L && dayTick <= 8500L ? "sweltering_noon" : "hot_day";
@@ -1835,12 +2058,23 @@ public final class TemperaturePhysics {
         return "";
     }
 
-    /** Off-hand warms STRONGER than main-hand (trading off shield slot!). Option A: Soul cools! */
-    private static double getHeldThermal(ItemStack stack, boolean offhand) {
+    /** Tiered off-hand > main-hand warmth/cooling (plain torches soften underwater; Soul stays cool!). */
+    private static double getHeldThermal(ItemStack stack, boolean offhand, boolean inRealWater) {
+        if (stack.isEmpty()) return 0.0;
+        Item item = stack.getItem();
         ItemTempTag tag = TemperatureCatalog.classifyItemTag(stack);
-        if (tag == ItemTempTag.POCKET_WARMER) return offhand ? 2.4 : 1.6;
+        if (tag == ItemTempTag.POCKET_WARMER) {
+            double v = item == Items.LAVA_BUCKET ? (offhand ? 3.0 : 2.2) : (offhand ? 2.4 : 1.6);
+            if (inRealWater && item == Items.TORCH) v *= 0.40;
+            return v;
+        }
         if (tag == ItemTempTag.SOUL_COOL) return offhand ? -2.0 : -1.4;
-        if (tag == ItemTempTag.COOL_PACK) return offhand ? -2.2 : -1.6;
+        if (tag == ItemTempTag.COOL_PACK) {
+            if (item == Items.BLUE_ICE) return offhand ? -2.6 : -1.9;
+            if (item == Items.PACKED_ICE) return offhand ? -2.2 : -1.6;
+            if (item == Items.ICE || item == Items.POWDER_SNOW_BUCKET) return offhand ? -1.9 : -1.3;
+            return offhand ? -1.4 : -1.0; // Snowball
+        }
         return 0.0;
     }
 
