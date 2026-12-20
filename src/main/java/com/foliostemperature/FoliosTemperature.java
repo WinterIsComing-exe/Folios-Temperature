@@ -20,11 +20,15 @@ import java.util.List;
 @Mod(FoliosTemperature.MODID)
 public class FoliosTemperature {
     public static final String MODID = "foliostemperature";
-    public static final String PROTOCOL_VERSION = "8";
+    public static final String PROTOCOL_VERSION = "9";
     public static final Logger LOGGER = LoggerFactory.getLogger("FoliosTemperature");
 
     public static final ResourceLocation REFRESHED_SPEED_ID =
             ResourceLocation.fromNamespaceAndPath(MODID, "refreshed_speed");
+    public static final ResourceLocation BREAK_SPEED_ID =
+            ResourceLocation.fromNamespaceAndPath(MODID, "break_speed_mod");
+    public static final ResourceLocation ATTACK_SPEED_ID =
+            ResourceLocation.fromNamespaceAndPath(MODID, "attack_speed_mod");
 
     public FoliosTemperature(IEventBus modEventBus, ModContainer modContainer) {
         TemperatureCompat.init();
@@ -67,21 +71,31 @@ public class FoliosTemperature {
         BOTTOM_RIGHT
     }
 
+    public enum HudChipStyle {
+        SMART,
+        ICONS_ONLY,
+        FULL_TEXT,
+        COMPACT
+    }
+
     public enum BalancePreset {
-        COZY(0.75, 0.82, 0.65, 1.25),
-        BALANCED(1.00, 1.00, 1.00, 1.00),
-        HARSH(1.30, 1.22, 1.35, 0.80);
+        COZY(0.75, 0.82, 0.65, 1.25, 20),
+        BALANCED(1.00, 1.00, 1.00, 1.00, 15),
+        HARSH(1.30, 1.22, 1.35, 0.80, 10);
 
         public final double speedScale;
         public final double heatCurveScale;
         public final double damageScale;
         public final double comfortScale;
+        public final int rampSeconds;
 
-        BalancePreset(double speedScale, double heatCurveScale, double damageScale, double comfortScale) {
+        BalancePreset(double speedScale, double heatCurveScale, double damageScale,
+                      double comfortScale, int rampSeconds) {
             this.speedScale = speedScale;
             this.heatCurveScale = heatCurveScale;
             this.damageScale = damageScale;
             this.comfortScale = comfortScale;
+            this.rampSeconds = rampSeconds;
         }
     }
 
@@ -106,15 +120,16 @@ public class FoliosTemperature {
         SUN_SHADE,
         POCKET_WARMER,
         COOL_PACK,
+        SOUL_COOL,
+        DIVING_GEAR,
         FROST_GEAR,
         HEAT_GEAR
     }
 
     /**
-     * Clinically corrected core body temperature stages:
+     * Clinically grounded core body temperature stages:
      * - Shivering peaks in SHIVERING/FREEZING, falters in HYPOTHERMIA, STOPS below 31.2C.
      * - Classic Heatstroke (>= 40.8C) exhibits anhidrosis (sweating stops; dry flushed heat).
-     * - Core 29.5-31.2C is SEVERE_HYPOTHERMIA ("Severe Cold"), NOT localized frostbite.
      */
     public enum TemperatureState {
         CRITICAL_HYPOTHERMIA("critical_hypothermia", Double.NEGATIVE_INFINITY, 29.5, 0xEBFBFF, true),
@@ -231,16 +246,22 @@ public class FoliosTemperature {
             public final ModConfigSpec.BooleanValue enableThermalLag;
             public final ModConfigSpec.BooleanValue enableStackEffect;
             public final ModConfigSpec.BooleanValue enableFrostHollows;
+            public final ModConfigSpec.BooleanValue enableWeatherFronts;
+            public final ModConfigSpec.BooleanValue enableSauna;
 
             public final ModConfigSpec.BooleanValue enableArmorInsulation;
             public final ModConfigSpec.BooleanValue enableMetalSunHeat;
+            public final ModConfigSpec.BooleanValue enableDyedAlbedo;
             public final ModConfigSpec.BooleanValue enableEnchantmentSynergy;
             public final ModConfigSpec.BooleanValue enableAcclimatization;
             public final ModConfigSpec.DoubleValue acclimationSpeedMultiplier;
             public final ModConfigSpec.BooleanValue enableThermalShock;
 
             public final ModConfigSpec.BooleanValue enablePunishments;
+            public final ModConfigSpec.BooleanValue enableAdrenaline;
+            public final ModConfigSpec.BooleanValue enableExertionHeat;
             public final ModConfigSpec.BooleanValue enableComfortRewards;
+            public final ModConfigSpec.BooleanValue enableComfortRested;
             public final ModConfigSpec.BooleanValue enableComfortStreaks;
             public final ModConfigSpec.BooleanValue enableStuffyPenalties;
             public final ModConfigSpec.BooleanValue enableAlcoholEffects;
@@ -275,10 +296,10 @@ public class FoliosTemperature {
                 enableMod = b.comment("Master toggle for Folio's Temperature.").define("enableMod", true);
                 balancePreset = b.comment("Global difficulty preset: COZY, BALANCED, or HARSH.")
                         .defineEnum("balancePreset", BalancePreset.BALANCED);
-                gracePeriodSeconds = b.comment("Grace seconds on first join.")
-                        .defineInRange("gracePeriodSeconds", 30, 0, 300);
-                corpseRunGraceSeconds = b.comment("Grace seconds on death respawn (supports Corpse mod runs).")
-                        .defineInRange("corpseRunGraceSeconds", 60, 0, 300);
+                gracePeriodSeconds = b.comment("Grace seconds on first join (clears immediately on lava/fire/powder snow).")
+                        .defineInRange("gracePeriodSeconds", 20, 0, 300);
+                corpseRunGraceSeconds = b.comment("Grace seconds on death respawn (Corpse run buffer; clears on direct hazard).")
+                        .defineInRange("corpseRunGraceSeconds", 20, 0, 300);
                 tempChangeSpeedMultiplier = b.comment("Global multiplier for thermal shift speed.")
                         .defineInRange("tempChangeSpeedMultiplier", 1.0, 0.1, 5.0);
                 b.pop();
@@ -287,7 +308,7 @@ public class FoliosTemperature {
                 seasonStrength = b.comment("Multiplier for Serene Seasons impact.").defineInRange("seasonStrength", 1.0, 0.0, 3.0);
                 shelterStrength = b.comment("Multiplier for shelter and trapped room air insulation.").defineInRange("shelterStrength", 1.0, 0.0, 2.0);
                 wetnessStrength = b.comment("Multiplier for rain/water and evaporative wind chill.").defineInRange("wetnessStrength", 1.0, 0.0, 2.0);
-                blockHeatStrength = b.comment("Multiplier for radiant heat/cold from campfires, torches, stoves, furnaces, lava, Create fans/burners, and ice.")
+                blockHeatStrength = b.comment("Multiplier for radiant heat/cold from fires, soul flames, stoves, furnaces, lava, Create fans/burners, and ice.")
                         .defineInRange("blockHeatStrength", 1.0, 0.0, 3.0);
                 roomHeatStrength = b.comment("Multiplier for convective indoor room wattage buildup and trapped stuffiness heat.")
                         .defineInRange("roomHeatStrength", 1.0, 0.0, 3.0);
@@ -295,22 +316,28 @@ public class FoliosTemperature {
                         .defineInRange("heatCurveStrength", 1.0, 0.5, 2.0);
                 enableWallOcclusion = b.comment("Solid walls attenuate radiant heat/cold smoothly (slabs/stairs partially pass).")
                         .define("enableWallOcclusion", true);
-                enableFloorConduction = b.comment("Ice/stone floors bleed chill through feet; wood/wool/carpet/bison_fur insulate.")
+                enableFloorConduction = b.comment("Ice/stone/metal/mud floors conduct cold or desert heat; wool/wood/hay/straw rugs/bison_fur insulate.")
                         .define("enableFloorConduction", true);
-                enableThermalLag = b.comment("Thick stone/brick/terracotta rooms absorb daytime heat slowly and radiate gentle warmth at night.")
+                enableThermalLag = b.comment("Thick stone/brick/terracotta rooms buffer daytime heat and release warmth gently at night.")
                         .define("enableThermalLag", true);
-                enableStackEffect = b.comment("Warm air rises inside multi-story rooms; high roof vents dump excess heat faster than low doors.")
+                enableStackEffect = b.comment("Warm air rises inside rooms; high roof vents dump excess heat faster than low doors.")
                         .define("enableStackEffect", true);
                 enableFrostHollows = b.comment("Calm deep terrain depressions trap denser cold air on clear nights.")
                         .define("enableFrostHollows", true);
+                enableWeatherFronts = b.comment("Gentle world-seed multi-day weather fronts (+/-3C heatwaves and cold snaps).")
+                        .define("enableWeatherFronts", true);
+                enableSauna = b.comment("Enclosed rooms with water/cauldron + heat or heating cask act as Steam Saunas (no smoke stuffiness).")
+                        .define("enableSauna", true);
                 b.pop();
 
                 b.push("adaptation");
-                enableArmorInsulation = b.comment("Leather/fur insulates cold & blocks powder snow; Netherite resists Nether heat; Alex's Mobs & Create gear synergies.")
+                enableArmorInsulation = b.comment("Leather/fur insulates cold & powder snow; Netherite resists Nether heat; Create diving & Alex's Mobs gear synergies.")
                         .define("enableArmorInsulation", true);
-                enableMetalSunHeat = b.comment("Iron/Gold/Copper/Netherite armor traps extra heat in open blazing midday sun (Diamond & Cardboard excluded).")
+                enableMetalSunHeat = b.comment("Iron/Gold/Chain/Netherite/Copper diving armor traps extra heat in blazing midday sun (Diamond & Cardboard excluded).")
                         .define("enableMetalSunHeat", true);
-                enableEnchantmentSynergy = b.comment("Fire Protection cools ambient heat/Nether stress; Frost Walker softens ice chill; Respiration softens thin high-peak air.")
+                enableDyedAlbedo = b.comment("White dyed leather reflects slight desert sun glare; black absorbs slightly more sun warmth.")
+                        .define("enableDyedAlbedo", true);
+                enableEnchantmentSynergy = b.comment("Fire Protection cools heat/Nether stress; Frost Walker softens ice/snow floors; Respiration cushions deep dives & peaks.")
                         .define("enableEnchantmentSynergy", true);
                 enableAcclimatization = b.comment("Gradually adapt tolerance to cold or hot climates over days of exposure.")
                         .define("enableAcclimatization", true);
@@ -321,37 +348,48 @@ public class FoliosTemperature {
                 b.pop();
 
                 b.push("gameplay");
-                enablePunishments = b.comment("Enable graduated thermal effects and natural regen slowdown.").define("enablePunishments", true);
-                enableComfortRewards = b.comment("Enable Hearth, Rainy/Snowy Hearth, Home Hearth, Hot Springs, Fresh Air, and Refreshed bonuses.")
+                enablePunishments = b.comment("Enable 3-stage soft escalation friction and natural regen slowdown.").define("enablePunishments", true);
+                enableAdrenaline = b.comment("Active mob/player combat grants brief Adrenaline that suppresses mild cold stiff fingers.")
+                        .define("enableAdrenaline", true);
+                enableExertionHeat = b.comment("Sprinting, mining, combat swings, and Dolphin's Grace add mild metabolic warmth.")
+                        .define("enableExertionHeat", true);
+                enableComfortRewards = b.comment("Enable Hearth, Rainy/Snowy/Storm Hearth, Home Hearth, Hot Springs, Fresh Air, Second Wind, and Refreshed bonuses.")
                         .define("enableComfortRewards", true);
-                enableComfortStreaks = b.comment("Staying Balanced steadily for 60s+ grants Thriving hunger grace.").define("enableComfortStreaks", true);
-                enableStuffyPenalties = b.comment("Unvented stuffy rooms trap real extra heat and pause Hearth regen until vented.")
+                enableComfortRested = b.comment("Enable Valheim-style 11-category home Comfort charging a portable Rested buff (3-12+ min).")
+                        .define("enableComfortRested", true);
+                enableComfortStreaks = b.comment("Staying Balanced steadily for 60s+ grants Thriving hunger grace.")
+                        .define("enableComfortStreaks", true);
+                enableStuffyPenalties = b.comment("Small (<160 vol) unvented stuffy rooms trap extra heat and pause Hearth regen until vented.")
                         .define("enableStuffyPenalties", true);
-                enableAlcoholEffects = b.comment("Alcohol creates brief false warmth while increasing cold heat loss.").define("enableAlcoholEffects", true);
-                enableFunGimmicks = b.comment("Enable shake-off water, cauldron rinse/soak, warming hands, bed warmth, spicy food, shared fire, pet/barn warmth, hot springs, and snowballs.")
+                enableAlcoholEffects = b.comment("Alcohol creates brief false warmth while increasing cold heat loss.")
+                        .define("enableAlcoholEffects", true);
+                enableFunGimmicks = b.comment("Enable shake-off water, cauldron dips, warming hands, marshmallows, Wind Charge cool, Snow Golem AC, wet sponge, and snowballs.")
                         .define("enableFunGimmicks", true);
-                enableHeatstrokeNausea = b.comment("Enable mild nausea wobble during Heatstroke (off by default).").define("enableHeatstrokeNausea", false);
-                enablePeriodicDamage = b.comment("Enable periodic damage at Critical Cold or Critical Heat.").define("enablePeriodicDamage", true);
+                enableHeatstrokeNausea = b.comment("Enable mild nausea wobble during Heatstroke (off by default).")
+                        .define("enableHeatstrokeNausea", false);
+                enablePeriodicDamage = b.comment("Enable periodic damage at Critical Cold or Critical Heat.")
+                        .define("enablePeriodicDamage", true);
                 damageAmount = b.comment("Damage per pulse in HP (2.0 = 1 heart).").defineInRange("damageAmount", 1.5, 0.5, 10.0);
                 damageIntervalTicks = b.comment("Ticks between damage pulses (20 = 1s).").defineInRange("damageIntervalTicks", 80, 20, 600);
                 b.pop();
 
                 b.push("feedback");
-                enableParticles = b.comment("Show breath vapor, drying steam, droplets, smoke, and sweat.").define("enableParticles", true);
-                enableDangerSound = b.comment("Play quiet sound cues for danger, fire warmth, and splashes.").define("enableDangerSound", true);
+                enableParticles = b.comment("Show breath vapor, drying steam, droplets, smoke, ice sparks, and sweat.").define("enableParticles", true);
+                enableDangerSound = b.comment("Play quiet event-edge sound cues for danger, fire warmth, Rested, sauna, and splashes.").define("enableDangerSound", true);
                 enableDangerToast = b.comment("Show critical danger warning whisper.").define("enableDangerToast", true);
                 enableFlavorAlerts = b.comment("Show short ambient whispers above the HUD.").define("enableFlavorAlerts", true);
-                enableFirstTimeTips = b.comment("Show one-time actionable survival tips on first real cold/heat stress.")
+                enableFirstTimeTips = b.comment("Show one-time actionable survival tips on first cold/heat stress and first deep dive.")
                         .define("enableFirstTimeTips", true);
-                enableDeathTips = b.comment("Show one helpful tip after dying to hypothermia or hyperthermia.").define("enableDeathTips", true);
+                enableDeathTips = b.comment("Show one helpful tip after dying to hypothermia or hyperthermia.")
+                        .define("enableDeathTips", true);
                 b.pop();
 
                 b.push("compatibility");
                 enableSereneSeasonsCompat = b.comment("Soft compatibility with Serene Seasons / Plus.").define("enableSereneSeasonsCompat", true);
                 enableThirstCompat = b.comment("Soft compatibility with Thirst Was Taken.").define("enableThirstCompat", true);
-                enableCreateCompat = b.comment("Soft compatibility with Create Blaze Burners, Steam Engines, Armors, and blowing-only Encased Fans.")
+                enableCreateCompat = b.comment("Soft compatibility with Create Blaze Burners, Steam Engines, Diving Suits, Cardboard, and blowing Encased Fans.")
                         .define("enableCreateCompat", true);
-                enableCuriosCompat = b.comment("Soft compatibility with Curios API (tiered belt-mounted Traveler's Lantern warmth).")
+                enableCuriosCompat = b.comment("Soft compatibility with Curios API (tiered belt-mounted lanterns; Soul cools, regular warms).")
                         .define("enableCuriosCompat", true);
                 b.pop();
 
@@ -378,8 +416,10 @@ public class FoliosTemperature {
             public final ModConfigSpec.BooleanValue hudEnabled;
             public final ModConfigSpec.EnumValue<HudMode> hudMode;
             public final ModConfigSpec.EnumValue<HudAnchor> hudAnchor;
+            public final ModConfigSpec.EnumValue<HudChipStyle> hudChipStyle;
             public final ModConfigSpec.EnumValue<WhisperMode> whisperMode;
             public final ModConfigSpec.BooleanValue enableEasterEggs;
+            public final ModConfigSpec.BooleanValue enableHudHoverTooltips;
             public final ModConfigSpec.IntValue hudXOffset;
             public final ModConfigSpec.IntValue hudYOffset;
             public final ModConfigSpec.BooleanValue showCelsius;
@@ -403,10 +443,14 @@ public class FoliosTemperature {
                         .defineEnum("hudMode", HudMode.FULL);
                 hudAnchor = b.comment("Screen anchor position for the HUD (helps avoid hotbar-right mod conflicts).")
                         .defineEnum("hudAnchor", HudAnchor.HOTBAR_RIGHT);
+                hudChipStyle = b.comment("Status chip layout: SMART (top chips + compact icon pills), ICONS_ONLY, FULL_TEXT, or COMPACT (+N).")
+                        .defineEnum("hudChipStyle", HudChipStyle.SMART);
                 whisperMode = b.comment("Whisper verbosity: ALL, IMPORTANT_ONLY, or OFF.")
                         .defineEnum("whisperMode", WhisperMode.ALL);
                 enableEasterEggs = b.comment("Allow rare movie/game/anime/meme whisper easter eggs (never replaces critical danger alerts).")
                         .define("enableEasterEggs", true);
+                enableHudHoverTooltips = b.comment("Show detailed chip/bar tooltips when hovering the HUD while Chat is open.")
+                        .define("enableHudHoverTooltips", true);
                 hudXOffset = b.comment("Horizontal pixel offset from anchor.").defineInRange("hudXOffset", 0, -500, 500);
                 hudYOffset = b.comment("Vertical pixel offset from anchor.").defineInRange("hudYOffset", 0, -500, 500);
                 showCelsius = b.comment("Show temperature readout beside the bars.").define("showCelsius", true);
@@ -414,17 +458,17 @@ public class FoliosTemperature {
                         .define("showFahrenheit", false);
                 alwaysShowStageName = b.comment("Always show the stage name instead of the live scenario.").define("alwaysShowStageName", false);
                 showScenarioTag = b.comment("Show live scenario tag beneath the temperature readout.").define("showScenarioTag", true);
-                showBuffBadges = b.comment("Show compact icon + metric status chips above the HUD.").define("showBuffBadges", true);
+                showBuffBadges = b.comment("Show compact silhouette status chips above the HUD.").define("showBuffBadges", true);
                 showTrendArrow = b.comment("Show direction arrow beside readout when shifting noticeably (>= 0.025C/s).").define("showTrendArrow", true);
                 showTargetPip = b.comment("Show target drift tick inside the active bar.").define("showTargetPip", true);
                 fadeWhenBalanced = b.comment("Slightly soften HUD opacity when Balanced and steady.").define("fadeWhenBalanced", false);
-                enableAvatarExpressions = b.comment("Show frost, sweat/anhidrosis, breath, flame, steam, rain, and sparkle cues on the Avatar.")
+                enableAvatarExpressions = b.comment("Show frost, sweat/anhidrosis, breath, flame, steam, bubbles, wind streaks, and glow cues on the Avatar.")
                         .define("enableAvatarExpressions", true);
                 enableExtremeHudBlink = b.comment("Blink HUD frame and warning icon in extreme cold/heat (no fullscreen vignette).")
                         .define("enableExtremeHudBlink", true);
-                enableWetnessChip = b.comment("Show wetness percentage chip while damp outside water.").define("enableWetnessChip", true);
+                enableWetnessChip = b.comment("Show wetness percentage while damp outside water.").define("enableWetnessChip", true);
                 enableExactDrainMetrics = b.comment("Show exact hunger drain interval (adjusted for cold adaptation) on chips.").define("enableExactDrainMetrics", true);
-                enableItemTooltips = b.comment("Show short thermal tags on warming/cooling/spicy/insulated items.").define("enableItemTooltips", true);
+                enableItemTooltips = b.comment("Show thermal tags on warming/cooling/spicy/insulated/diving/soul items.").define("enableItemTooltips", true);
                 b.pop();
             }
         }
