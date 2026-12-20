@@ -15,6 +15,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.ArmorMaterials;
+import net.minecraft.world.item.FishingRodItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -27,21 +28,21 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.FlowerPotBlock;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Verified catalog of blocks, items, vessels, floor conduction, and biomes
- * (Vanilla + Terralith 2.6.2 + Farmer's Delight + Brewin' And Chewin' + Youkais' Feasts
- *  + Hearth & Harvest + Burnt + Alex's Mobs + Create 6.0 + Small Ships 2.0.2).
- * Mod-specific matches are strictly gated on TemperatureCompat.is*Loaded().
+ * Verified catalog of blocks, items, vessels, floor conduction, comfort props, and biomes
+ * (Vanilla 1.21.1 + Terralith 2.6.2 + Farmer's Delight + Brewin' And Chewin' + Youkais' Feasts
+ *  + Hearth & Harvest + Burnt + Alex's Mobs + Create 6.0 + Small Ships 2.0.2 + Starcatcher + Comforts).
  */
 public final class TemperatureCatalog {
     // Datapack tags
@@ -51,8 +52,11 @@ public final class TemperatureCatalog {
             BlockTags.create(ResourceLocation.fromNamespaceAndPath(FoliosTemperature.MODID, "mild_heat_sources"));
     public static final TagKey<Block> COLD_SOURCES =
             BlockTags.create(ResourceLocation.fromNamespaceAndPath(FoliosTemperature.MODID, "cold_sources"));
+    // Support both singular (legacy) and plural (1.21.1 FD addons)
     public static final TagKey<Block> FD_HEAT_SOURCE =
             BlockTags.create(ResourceLocation.fromNamespaceAndPath("farmersdelight", "heat_source"));
+    public static final TagKey<Block> FD_HEAT_SOURCES =
+            BlockTags.create(ResourceLocation.fromNamespaceAndPath("farmersdelight", "heat_sources"));
 
     public static final TagKey<Item> WARMING_FOODS =
             TagKey.create(Registries.ITEM, ResourceLocation.fromNamespaceAndPath(FoliosTemperature.MODID, "warming_foods"));
@@ -105,9 +109,22 @@ public final class TemperatureCatalog {
     public static final byte BK_EXTRA_HEAT = 29;
     public static final byte BK_EXTRA_MILD = 30;
     public static final byte BK_EXTRA_COLD = 31;
+    public static final byte BK_SOUL_CAMPFIRE = 32;
+    public static final byte BK_SOUL_FIRE = 33;
+    public static final byte BK_SOUL_LIGHT = 34;
+    public static final byte BK_POWDER_SNOW_CAULDRON = 35;
+    public static final byte BK_WET_SPONGE = 36;
+    public static final byte BK_RESPAWN_ANCHOR = 37;
+    public static final byte BK_MILD_LAMP = 38;
+    public static final byte BK_AMETHYST = 39;
+    public static final byte BK_JUKEBOX = 40;
+    public static final byte BK_COMFORT_BOOK = 41;
+    public static final byte BK_COMFORT_GREENERY = 42;
+    public static final byte BK_COMFORT_TABLE = 43;
+    public static final byte BK_COMFORT_DECOR = 44;
 
-    // Swapped atomically on config reload for zero-lock safety
-    private static volatile IdentityHashMap<Block, Byte> BLOCK_KIND_CACHE = new IdentityHashMap<>();
+    // Thread-safe & atomically swapped on config reload (safe for singleplayer integrated JVM)
+    private static volatile ConcurrentHashMap<Block, Byte> BLOCK_KIND_CACHE = new ConcurrentHashMap<>();
     private static volatile Set<Block> OVERRIDE_HEAT_BLOCKS = Set.of();
     private static volatile Set<Block> OVERRIDE_MILD_BLOCKS = Set.of();
     private static volatile Set<Block> OVERRIDE_COLD_BLOCKS = Set.of();
@@ -127,7 +144,7 @@ public final class TemperatureCatalog {
             OVERRIDE_COOL_ITEMS = parseItemSet(TemperatureConfig.COMMON.extraCoolingItems.get(), "extraCoolingItems");
             OVERRIDE_SPICY_ITEMS = parseItemSet(TemperatureConfig.COMMON.extraSpicyItems.get(), "extraSpicyItems");
             OVERRIDE_ALCOHOL_ITEMS = parseItemSet(TemperatureConfig.COMMON.extraAlcoholItems.get(), "extraAlcoholItems");
-            BLOCK_KIND_CACHE = new IdentityHashMap<>();
+            BLOCK_KIND_CACHE = new ConcurrentHashMap<>();
             FoliosTemperature.LOGGER.info("Reloaded Folio's Temperature TOML overrides (blocks:{}/{}/{}, items:{}/{}/{}/{}).",
                     OVERRIDE_HEAT_BLOCKS.size(), OVERRIDE_MILD_BLOCKS.size(), OVERRIDE_COLD_BLOCKS.size(),
                     OVERRIDE_WARM_ITEMS.size(), OVERRIDE_COOL_ITEMS.size(),
@@ -172,7 +189,7 @@ public final class TemperatureCatalog {
     }
 
     public static byte classifyBlock(Block b, BlockState state) {
-        IdentityHashMap<Block, Byte> cache = BLOCK_KIND_CACHE;
+        ConcurrentHashMap<Block, Byte> cache = BLOCK_KIND_CACHE;
         Byte cached = cache.get(b);
         if (cached != null) return cached;
         byte kind = computeBlockKind(b, state);
@@ -187,15 +204,23 @@ public final class TemperatureCatalog {
 
         if (b == Blocks.LAVA) return BK_LAVA;
         if (b == Blocks.LAVA_CAULDRON) return BK_LAVA_CAULDRON;
+        if (b == Blocks.POWDER_SNOW_CAULDRON) return BK_POWDER_SNOW_CAULDRON;
+        if (b == Blocks.SOUL_CAMPFIRE) return BK_SOUL_CAMPFIRE;
         if (b instanceof CampfireBlock) return BK_CAMPFIRE;
-        if (b == Blocks.FIRE || b == Blocks.SOUL_FIRE) return BK_FIRE;
+        if (b == Blocks.SOUL_FIRE) return BK_SOUL_FIRE;
+        if (b == Blocks.FIRE) return BK_FIRE;
         if (b == Blocks.MAGMA_BLOCK) return BK_MAGMA;
         if (b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER) return BK_FURNACE;
         if (b == Blocks.BREWING_STAND) return BK_BREWING;
         if (b == Blocks.NETHER_PORTAL) return BK_NETHER_PORTAL;
+        if (b == Blocks.RESPAWN_ANCHOR) return BK_RESPAWN_ANCHOR;
+        if (b == Blocks.WET_SPONGE) return BK_WET_SPONGE;
+        if (b == Blocks.AMETHYST_BLOCK || b == Blocks.BUDDING_AMETHYST) return BK_AMETHYST;
+        if (b == Blocks.JUKEBOX) return BK_JUKEBOX;
+        if (b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH || b == Blocks.SOUL_LANTERN) return BK_SOUL_LIGHT;
         if (state.is(BlockTags.CANDLES)) return BK_CANDLE;
-        if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN
-                || b == Blocks.SOUL_LANTERN || b == Blocks.JACK_O_LANTERN) return BK_MILD_TORCH;
+        if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN || b == Blocks.JACK_O_LANTERN) return BK_MILD_TORCH;
+        if (b == Blocks.GLOWSTONE || b == Blocks.SHROOMLIGHT || b == Blocks.REDSTONE_LAMP) return BK_MILD_LAMP;
 
         if (b == Blocks.BLUE_ICE) return BK_BLUE_ICE;
         if (b == Blocks.PACKED_ICE) return BK_PACKED_ICE;
@@ -204,13 +229,19 @@ public final class TemperatureCatalog {
         if (b == Blocks.SNOW_BLOCK) return BK_SNOW_BLOCK;
 
         if (state.is(BlockTags.BEDS)) return BK_BED;
-        if (b == Blocks.BOOKSHELF || state.is(BlockTags.WOOL) || state.is(BlockTags.WOOL_CARPETS)) return BK_COZY_DECOR;
+        if (b == Blocks.BOOKSHELF || b == Blocks.CHISELED_BOOKSHELF || b == Blocks.LECTERN) return BK_COMFORT_BOOK;
+        if (b instanceof FlowerPotBlock || b == Blocks.FLOWER_POT || b == Blocks.AZALEA || b == Blocks.FLOWERING_AZALEA) return BK_COMFORT_GREENERY;
+        if (b == Blocks.CAKE || b == Blocks.CRAFTING_TABLE || b == Blocks.BARREL) return BK_COMFORT_TABLE;
+        if (state.is(BlockTags.BANNERS)) return BK_COMFORT_DECOR;
+        if (state.is(BlockTags.WOOL) || state.is(BlockTags.WOOL_CARPETS)) return BK_COZY_DECOR;
 
         ResourceLocation key = BuiltInRegistries.BLOCK.getKey(b);
         String ns = key.getNamespace();
         String path = key.getPath();
 
-        // Burnt mod: active embers / fire barrels / copper fire only (ash & burnt ferns stay inert)
+        if (path.contains("copper_bulb")) return BK_MILD_LAMP;
+
+        // Burnt mod: active embers / fire barrels / copper fire only
         if (TemperatureCompat.isBurntLoaded() && ns.equals("burnt")) {
             if (path.contains("smolder") || path.contains("smoulder")
                     || path.contains("ember") || path.contains("blaze_barrel")
@@ -231,12 +262,23 @@ public final class TemperatureCatalog {
             if (path.contains("ice_crate")) return BK_ICE_CRATE;
         }
 
-        // Farmer's Delight blocks + tag
+        // Hearth & Harvest blocks
+        if (TemperatureCompat.isHearthAndHarvestLoaded() && ns.equals("hearthandharvest")) {
+            if (path.contains("cask") || path.contains("keg")) return BK_COMFORT_TABLE;
+            if (path.contains("straw_rug") || path.contains("hay_rug")) return BK_COZY_DECOR;
+        }
+
+        // Starcatcher aquariums
+        if (TemperatureCompat.isStarcatcherLoaded() && ns.equals("starcatcher") && path.contains("aquarium")) {
+            return BK_COMFORT_DECOR;
+        }
+
+        // Farmer's Delight blocks + both singular/plural heat_source(s) tags
         if (TemperatureCompat.isFarmersDelightLoaded()) {
             if (path.contains("cooking_pot")) return BK_COOKING_POT;
             if (path.equals("skillet") || path.endsWith("_skillet")) return BK_SKILLET;
             if (path.contains("stove")) return BK_STOVE;
-            if (state.is(FD_HEAT_SOURCE)) return BK_HEAT_TAG;
+            if (state.is(FD_HEAT_SOURCES) || state.is(FD_HEAT_SOURCE)) return BK_HEAT_TAG;
         }
 
         // Alex's Mobs cozy floor decor
@@ -250,10 +292,18 @@ public final class TemperatureCatalog {
         return BK_INERT;
     }
 
-    /** Floor conduction offset in degC: wool/wood/bison_fur insulate feet, ice/stone bleed chill. */
+    /** Base floor conduction offset in degC (metal & sun-baked floors handled contextually in physics). */
     public static double classifyFloorConduction(BlockState floor, BlockState feet) {
         if (isInsulatingFloor(feet) || isInsulatingFloor(floor)) {
             if (feet.is(BlockTags.WOOL_CARPETS) || floor.is(BlockTags.WOOL)) return +0.9;
+            if (TemperatureCompat.isHearthAndHarvestLoaded()) {
+                String p1 = BuiltInRegistries.BLOCK.getKey(floor.getBlock()).getPath();
+                String p2 = BuiltInRegistries.BLOCK.getKey(feet.getBlock()).getPath();
+                if (p1.contains("straw_rug") || p2.contains("straw_rug")
+                        || p1.contains("hay_rug") || p2.contains("hay_rug")) {
+                    return +0.8;
+                }
+            }
             if (TemperatureCompat.isAlexsMobsLoaded()) {
                 String p1 = BuiltInRegistries.BLOCK.getKey(floor.getBlock()).getPath();
                 String p2 = BuiltInRegistries.BLOCK.getKey(feet.getBlock()).getPath();
@@ -267,33 +317,77 @@ public final class TemperatureCatalog {
         if (fb == Blocks.ICE || fb == Blocks.FROSTED_ICE || fb == Blocks.POWDER_SNOW) return -1.5;
         if (fb == Blocks.SNOW_BLOCK || feet.is(Blocks.SNOW)) return -1.0;
         if (fb == Blocks.MAGMA_BLOCK) return +2.2;
+        if (fb == Blocks.MUD) return -0.6;
+        if (fb == Blocks.SCULK || fb == Blocks.SCULK_CATALYST || fb == Blocks.SCULK_SHRIEKER || fb == Blocks.SCULK_SENSOR) return -0.4;
         if (floor.is(BlockTags.BASE_STONE_OVERWORLD) || floor.is(BlockTags.STONE_BRICKS)
                 || fb == Blocks.COBBLESTONE || fb == Blocks.DEEPSLATE) return -0.5;
         return 0.0;
     }
 
-    private static boolean isInsulatingFloor(BlockState s) {
+    public static boolean isMetalFloorBlock(BlockState floor) {
+        Block fb = floor.getBlock();
+        if (fb == Blocks.IRON_BLOCK || fb == Blocks.RAW_IRON_BLOCK || fb == Blocks.NETHERITE_BLOCK
+                || fb == Blocks.ANVIL || fb == Blocks.CHIPPED_ANVIL || fb == Blocks.DAMAGED_ANVIL) {
+            return true;
+        }
+        String p = BuiltInRegistries.BLOCK.getKey(fb).getPath();
+        return p.contains("copper")
+                && !p.contains("ore") && !p.contains("grate") && !p.contains("bulb")
+                && !p.contains("trapdoor") && !p.contains("door");
+    }
+
+    public static boolean isSunBakedFloorBlock(BlockState floor) {
+        Block fb = floor.getBlock();
+        return fb == Blocks.SAND || fb == Blocks.RED_SAND || fb == Blocks.SANDSTONE
+                || fb == Blocks.RED_SANDSTONE || fb == Blocks.CUT_SANDSTONE || fb == Blocks.CUT_RED_SANDSTONE
+                || fb == Blocks.BASALT || fb == Blocks.SMOOTH_BASALT || fb == Blocks.BLACKSTONE
+                || floor.is(BlockTags.TERRACOTTA);
+    }
+
+    public static boolean isInsulatingFloor(BlockState s) {
         if (s.is(BlockTags.WOOL) || s.is(BlockTags.WOOL_CARPETS) || s.is(BlockTags.PLANKS)
                 || s.is(BlockTags.WOODEN_SLABS) || s.is(BlockTags.BEDS) || s.is(Blocks.HAY_BLOCK)
                 || s.is(Blocks.MOSS_BLOCK) || s.is(Blocks.MOSS_CARPET)) {
             return true;
         }
-        if (TemperatureCompat.isAlexsMobsLoaded()) {
-            String p = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
-            return p.contains("bison_fur");
+        String p = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
+        if (TemperatureCompat.isHearthAndHarvestLoaded() && (p.contains("straw_rug") || p.contains("hay_rug"))) {
+            return true;
         }
-        return false;
+        return TemperatureCompat.isAlexsMobsLoaded() && p.contains("bison_fur");
     }
 
     public static boolean isVesselEntity(Entity v) {
         if (v == null || v.isUnderWater()) return false;
         if (v instanceof Boat) return true;
         String id = BuiltInRegistries.ENTITY_TYPE.getKey(v.getType()).toString().toLowerCase(Locale.ROOT);
-        // All 7 Small Ships 2.0.2 classes + AstikorCarts + common rafts/airships
         return id.contains("boat") || id.contains("ship") || id.contains("raft") || id.contains("canoe")
                 || id.contains("cog") || id.contains("brigg") || id.contains("galley") || id.contains("drakkar")
                 || id.contains("galleon") || id.contains("caravel") || id.contains("dhow")
                 || id.contains("cart") || id.contains("wagon") || id.contains("airship");
+    }
+
+    public static boolean isFishingRodItem(ItemStack stack) {
+        if (stack.isEmpty()) return false;
+        if (stack.getItem() instanceof FishingRodItem) return true;
+        if (TemperatureCompat.isStarcatcherLoaded()) {
+            String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().toLowerCase(Locale.ROOT);
+            return id.startsWith("starcatcher:") && id.contains("rod");
+        }
+        return false;
+    }
+
+    public static boolean isMarshmallowItem(ItemStack stack) {
+        if (stack.isEmpty()) return false;
+        String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath().toLowerCase(Locale.ROOT);
+        return id.contains("marshmallow");
+    }
+
+    public static boolean isCreateDivingId(String id) {
+        if (!id.startsWith("create:")) return false;
+        String path = id.substring("create:".length());
+        return path.contains("diving_helmet") || path.contains("diving_boots")
+                || path.equals("copper_backtank") || path.equals("netherite_backtank");
     }
 
     // ==================== ITEM CLASSIFICATION (PHYSICS + TOOLTIPS) ====================
@@ -307,7 +401,11 @@ public final class TemperatureCatalog {
         if (OVERRIDE_WARM_ITEMS.contains(item)) return ItemTempTag.WARMING;
         if (OVERRIDE_COOL_ITEMS.contains(item)) return ItemTempTag.COOLING;
 
-        if (item == Items.TORCH || item == Items.LANTERN || item == Items.SOUL_LANTERN || item == Items.LAVA_BUCKET) {
+        // Option A: Soul flames cool!
+        if (item == Items.SOUL_TORCH || item == Items.SOUL_LANTERN) {
+            return ItemTempTag.SOUL_COOL;
+        }
+        if (item == Items.TORCH || item == Items.LANTERN || item == Items.LAVA_BUCKET) {
             return ItemTempTag.POCKET_WARMER;
         }
         if (item == Items.SNOWBALL || item == Items.ICE || item == Items.PACKED_ICE
@@ -318,19 +416,28 @@ public final class TemperatureCatalog {
         String id = BuiltInRegistries.ITEM.getKey(item).toString().toLowerCase(Locale.ROOT);
         List<String> t = tokenize(id);
 
-        if (item instanceof ArmorItem armor) {
-            if (item == Items.TURTLE_HELMET) return ItemTempTag.SUN_SHADE;
+        // Check Create diving gear & cardboard BEFORE ArmorItem (backtanks may not extend ArmorItem!)
+        if (TemperatureCompat.isCreateLoaded() && id.startsWith("create:")) {
+            if (isCreateDivingId(id)) return ItemTempTag.DIVING_GEAR;
+            if (id.contains("cardboard_")) return ItemTempTag.INSULATED;
+        }
 
+        // Check Starcatcher sun hats
+        if (TemperatureCompat.isStarcatcherLoaded() && id.startsWith("starcatcher:")
+                && id.contains("fisherman") && id.contains("hat")) {
+            return ItemTempTag.SUN_SHADE;
+        }
+
+        if (item == Items.TURTLE_HELMET) return ItemTempTag.SUN_SHADE;
+
+        if (item instanceof ArmorItem armor) {
             if (TemperatureCompat.isAlexsMobsLoaded() && id.startsWith("alexsmobs:")) {
                 if (id.contains("froststalker_helmet")) return ItemTempTag.FROST_GEAR;
                 if (id.contains("crocodile_chestplate") || id.contains("roadrunner_boots")) return ItemTempTag.HEAT_GEAR;
                 if (id.contains("frontier_cap")) return ItemTempTag.INSULATED;
-                if (id.contains("sombrero") || id.contains("rocky_chestplate")) return ItemTempTag.SUN_SHADE;
-            }
-            if (TemperatureCompat.isCreateLoaded() && id.startsWith("create:")) {
-                if (id.contains("cardboard_")) return ItemTempTag.INSULATED;
-                if (id.contains("netherite_diving_")) return ItemTempTag.NETHER_WARD;
-                if (id.contains("copper_diving_")) return ItemTempTag.HEAT_TRAPPING;
+                if (id.contains("sombrero") || id.contains("rocky_chestplate") || id.contains("spiked_turtle_shell")) {
+                    return ItemTempTag.SUN_SHADE;
+                }
             }
             if (armor.getMaterial().is(ArmorMaterials.NETHERITE)) return ItemTempTag.NETHER_WARD;
             if (isInsulatingArmor(armor, t)) return ItemTempTag.INSULATED;
@@ -340,7 +447,7 @@ public final class TemperatureCatalog {
 
         if (!stack.has(DataComponents.FOOD) && hasAnyToken(t, "lantern", "torch")
                 && !id.contains("sea_lantern") && !id.contains("redstone_torch") && !id.contains("jack_o_lantern")) {
-            return ItemTempTag.POCKET_WARMER;
+            return hasAnyToken(t, "soul") ? ItemTempTag.SOUL_COOL : ItemTempTag.POCKET_WARMER;
         }
 
         if (item instanceof PotionItem) {
@@ -355,6 +462,7 @@ public final class TemperatureCatalog {
 
         if (item == Items.MILK_BUCKET) return ItemTempTag.NONE;
         if (item == Items.HONEY_BOTTLE) return ItemTempTag.WARMING;
+        if (item == Items.SWEET_BERRIES || item == Items.GLOW_BERRIES) return ItemTempTag.COOLING;
 
         UseAnim anim = stack.getUseAnimation();
         boolean edibleOrDrinkable = stack.has(DataComponents.FOOD)
@@ -362,17 +470,11 @@ public final class TemperatureCatalog {
         if (!edibleOrDrinkable) return ItemTempTag.NONE;
 
         // STRICT ORDER:
-        // 1. Non-alcoholic soft drinks / sparkling juice / FD apple cider
         if (isNonAlcoholicRefreshment(t, id)) return ItemTempTag.COOLING;
-        // 2. Icy foods, shaved ice, iced_tea, iced_coffee, cold_brew BEFORE WARMING!
         if (isIcyOrChilledFood(t, id)) return ItemTempTag.COOLING;
-        // 3. Spicy dishes (2-stage warm -> cooling sweat)
         if (isSpicyFood(t)) return ItemTempTag.SPICY;
-        // 4. Hot drinks, teas, soups, stews, congee
         if (isHotDrinkOrStew(stack, t)) return ItemTempTag.WARMING;
-        // 5. Alcohol (Brewin' And Chewin', Youkais' Feasts, Hearth & Harvest, universal)
         if (isAlcoholDrink(t, id)) return ItemTempTag.ALCOHOL;
-        // 6. Standard cooling juices, fruits, cucumber, melons
         if (isColdDrinkOrFruit(stack, t)) return ItemTempTag.COOLING;
         return ItemTempTag.NONE;
     }
@@ -386,7 +488,8 @@ public final class TemperatureCatalog {
     public static boolean isSunHeatingMetalArmor(ArmorItem armor) {
         return armor.getMaterial().is(ArmorMaterials.IRON)
                 || armor.getMaterial().is(ArmorMaterials.GOLD)
-                || armor.getMaterial().is(ArmorMaterials.NETHERITE);
+                || armor.getMaterial().is(ArmorMaterials.NETHERITE)
+                || armor.getMaterial().is(ArmorMaterials.CHAIN);
     }
 
     private static boolean isNonAlcoholicRefreshment(List<String> t, String id) {
@@ -401,12 +504,15 @@ public final class TemperatureCatalog {
                 || hasAdjacentTokens(t, "cold", "brew") || hasAdjacentTokens(t, "ice", "cream")
                 || hasAdjacentTokens(t, "shaved", "ice") || hasAdjacentTokens(t, "big", "popsicle")
                 || hasAdjacentTokens(t, "peach", "tapioca") || hasAdjacentTokens(t, "green", "water")
-                || hasAdjacentTokens(t, "agua", "fresca")) {
+                || hasAdjacentTokens(t, "agua", "fresca") || hasAdjacentTokens(t, "cold", "noodles")
+                || hasAdjacentTokens(t, "cold", "soba") || hasAdjacentTokens(t, "chilled", "soba")
+                || hasAdjacentTokens(t, "glow", "berry") && hasAnyToken(t, "custard")) {
             return true;
         }
         return hasAnyToken(t, "iced", "popsicle", "sorbet", "slush", "slushie", "smoothie",
                 "milkshake", "sherbet", "gelato", "granita", "affogato", "snowcone",
-                "shirayuki", "mizuyokan", "gazpacho", "lassi", "horchata", "kompot", "cucumber")
+                "shirayuki", "mizuyokan", "gazpacho", "lassi", "horchata", "kompot", "cucumber",
+                "blueberry", "raspberry", "grape", "grapes")
                 || id.endsWith(":ice");
     }
 
@@ -424,9 +530,9 @@ public final class TemperatureCatalog {
                 "cocoa", "coffee", "espresso", "latte", "mocha", "broth")) {
             return true;
         }
-        if (hasAdjacentTokens(t, "hot", "chocolate") || hasAdjacentTokens(t, "builders", "tea")
-                || hasAdjacentTokens(t, "fiery", "fondue") || hasAdjacentTokens(t, "hot", "toddy")
-                || hasAdjacentTokens(t, "mulled", "wine")) {
+        if (hasAdjacentTokens(t, "hot", "chocolate") || hasAdjacentTokens(t, "chocolate", "milk")
+                || hasAdjacentTokens(t, "builders", "tea") || hasAdjacentTokens(t, "fiery", "fondue")
+                || hasAdjacentTokens(t, "hot", "toddy") || hasAdjacentTokens(t, "mulled", "wine")) {
             return true;
         }
         return stack.is(WARMING_FOODS)
@@ -468,11 +574,14 @@ public final class TemperatureCatalog {
     }
 
     public static boolean isHeartyMeal(ItemStack stack, List<String> t) {
-        return stack.has(DataComponents.FOOD) && hasAnyToken(t,
+        return stack.has(DataComponents.FOOD) && (hasAnyToken(t,
                 "cooked", "steak", "roast", "roasted", "baked", "burger", "pie", "pasta",
                 "pizza", "quiche", "lasagna", "fried", "patty", "ham", "bacon", "sausage",
                 "kebab", "skewer", "cutlet", "bread", "rice", "roll", "feast",
-                "salmon", "cod", "tuna", "crab", "shrimp");
+                "salmon", "cod", "tuna", "crab", "shrimp", "pancake", "pancakes",
+                "waffle", "waffles", "potato")
+                || hasAdjacentTokens(t, "hot", "dog")
+                || hasAdjacentTokens(t, "cherry", "pie"));
     }
 
     // ==================== BIOME CLIMATE CATALOG (VANILLA + TERRALITH 2.6.2) ====================
@@ -480,12 +589,14 @@ public final class TemperatureCatalog {
     public record BiomeClimate(
             double baseAmbientC,
             double humidityPct,
-            String biomeFlag, // short descriptor key for whispers/scenarios
+            String biomeFlag,
             boolean desert, boolean coldDesert, boolean badlands, boolean snowyBadlands,
             boolean savanna, boolean jungle, boolean swamp, boolean volcanic, boolean hotSprings,
             boolean glacial, boolean oasis, boolean deepDark, boolean lushCave, boolean dripstone,
-            boolean specialCave, boolean mushroom, boolean cherry, boolean acacia,
-            boolean oceanOrRiver, boolean warmRiver, boolean beach,
+            boolean saltCave, boolean specialCave, boolean mushroom, boolean cherry, boolean acacia,
+            boolean oceanOrRiver, boolean warmRiver, boolean warmOcean, boolean lukewarmOcean,
+            boolean coldOcean, boolean frozenOcean, boolean beach, boolean skylands,
+            double waterSurfaceC, double waterDeepC,
             boolean soulNether, boolean warpedNether, boolean crimsonNether, boolean basaltNether,
             boolean infernoNether, boolean visceralNether, boolean crystalNether,
             boolean endSulfur, boolean endLush, boolean endCrystal, boolean endSmall,
@@ -497,19 +608,25 @@ public final class TemperatureCatalog {
         List<String> b = tokenize(biomePath);
         boolean isNether = level.dimension() == Level.NETHER;
         boolean isEnd = level.dimension() == Level.END;
-        boolean isOceanOrRiver = holder.is(BiomeTags.IS_OCEAN) || holder.is(BiomeTags.IS_RIVER);
+        boolean isOcean = holder.is(BiomeTags.IS_OCEAN) || hasAnyToken(b, "ocean");
+        boolean isRiver = holder.is(BiomeTags.IS_RIVER) || hasAnyToken(b, "river");
+        boolean isOceanOrRiver = isOcean || isRiver;
         boolean isBeach = hasAnyToken(b, "beach", "shore", "dunes");
+        boolean skylands = hasAnyToken(b, "skylands");
 
         boolean desert = false, coldDesert = false, badlands = false, snowyBadlands = false;
         boolean savanna = false, jungle = false, swamp = false, volcanic = false, hotSprings = false;
         boolean glacial = false, oasis = false, deepDark = false, lushCave = false, dripstone = false;
-        boolean specialCave = false, mushroom = false, cherry = false, acacia = false, warmRiver = false;
+        boolean saltCave = false, specialCave = false, mushroom = false, cherry = false, acacia = false;
+        boolean warmRiver = false, warmOcean = false, lukewarmOcean = false, coldOcean = false, frozenOcean = false;
         boolean soulNether = false, warpedNether = false, crimsonNether = false, basaltNether = false;
         boolean infernoNether = false, visceralNether = false, crystalNether = false;
         boolean endSulfur = false, endLush = false, endCrystal = false, endSmall = false, endHighlands = false, endChorus = false;
 
         double ambientC;
         double humidityPct = Mth.clamp(downfall * 85.0 + 10.0, 12.0, 95.0);
+        double waterSurfC = 16.0;
+        double waterDeepC = 5.0;
         String flag = "";
 
         if (isNether) {
@@ -549,72 +666,115 @@ public final class TemperatureCatalog {
                 ambientC = -8.0; flag = "end";
             }
         } else {
-            // Terralith 2.6.2 & Vanilla exceptions FIRST
-            if (hasAnyToken(b, "warm") && hasAnyToken(b, "river")) {
+            // Explicit ocean biome tiers (fixes warm_ocean bug!)
+            if (isOcean) {
+                humidityPct = 78.0;
+                if (hasAnyToken(b, "frozen", "ice", "icy")) {
+                    frozenOcean = true; ambientC = 0.0; waterSurfC = 1.0; waterDeepC = -1.0;
+                } else if (hasAnyToken(b, "cold")) {
+                    coldOcean = true; ambientC = 8.5; waterSurfC = 8.0; waterDeepC = 2.0;
+                } else if (hasAnyToken(b, "lukewarm")) {
+                    lukewarmOcean = true; ambientC = 21.0; waterSurfC = 21.0; waterDeepC = 11.0;
+                } else if (hasAnyToken(b, "warm")) {
+                    warmOcean = true; ambientC = 25.0; waterSurfC = 25.0; waterDeepC = 15.0;
+                } else {
+                    ambientC = 16.0; waterSurfC = 16.0; waterDeepC = 5.0;
+                }
+            } else if (hasAnyToken(b, "warm") && hasAnyToken(b, "river")) {
                 ambientC = 22.5; warmRiver = true; humidityPct = 65.0;
+                waterSurfC = 22.5; waterDeepC = 18.0;
             } else if (hasAnyToken(b, "oasis") || hasAdjacentTokens(b, "lush", "desert") || hasAdjacentTokens(b, "mirage", "isles")) {
                 ambientC = 24.5; oasis = true; humidityPct = 52.0;
+                waterSurfC = 22.0; waterDeepC = 17.0;
             } else if (hasAnyToken(b, "hot") && hasAnyToken(b, "springs")
                     || hasAnyToken(b, "yellowstone", "geyser")
                     || (hasAnyToken(b, "thermal") && !hasAnyToken(b, "caves"))) {
                 ambientC = 22.5; hotSprings = true; humidityPct = 78.0;
+                waterSurfC = 32.0; waterDeepC = 30.0;
             } else if (hasAnyToken(b, "thermal") && hasAnyToken(b, "caves")) {
                 ambientC = 32.5; volcanic = true; hotSprings = true; specialCave = true; humidityPct = 72.0;
+                waterSurfC = 32.0; waterDeepC = 30.0;
             } else if (hasAnyToken(b, "mantle")) {
                 ambientC = 35.5; volcanic = true; specialCave = true; humidityPct = 20.0;
+                waterSurfC = 28.0; waterDeepC = 25.0;
             } else if (hasAnyToken(b, "frostfire")) {
                 ambientC = -7.0; glacial = true; specialCave = true; humidityPct = 40.0;
+                waterSurfC = 1.0; waterDeepC = -1.0;
+            } else if (hasAdjacentTokens(b, "salt", "caves")) {
+                ambientC = 12.0; saltCave = true; specialCave = true; humidityPct = 28.0;
+                waterSurfC = 11.0; waterDeepC = 9.0;
             } else if (hasAdjacentTokens(b, "desert", "caves")) {
                 ambientC = 24.0; specialCave = true; humidityPct = 18.0;
+                waterSurfC = 19.0; waterDeepC = 14.0;
             } else if (hasAdjacentTokens(b, "fungal", "caves")) {
                 ambientC = 17.0; mushroom = true; specialCave = true; humidityPct = 78.0;
-            } else if (hasAnyToken(b, "skylands") && hasAnyToken(b, "winter")) {
+                waterSurfC = 15.0; waterDeepC = 12.0;
+            } else if (skylands && hasAnyToken(b, "winter")) {
                 ambientC = -5.5; glacial = true;
+                waterSurfC = 1.5; waterDeepC = 0.0;
             } else if (hasAnyToken(b, "alpha") && hasAnyToken(b, "winter")) {
                 ambientC = -4.0; glacial = true;
+                waterSurfC = 2.0; waterDeepC = 0.5;
             } else if (hasAnyToken(b, "cold") && (hasAnyToken(b, "desert") || hasAnyToken(b, "shrubland"))) {
                 ambientC = 2.0; coldDesert = true; humidityPct = 20.0;
+                waterSurfC = 6.0; waterDeepC = 3.0;
             } else if (hasAnyToken(b, "snowy") && (hasAnyToken(b, "badlands") || hasAnyToken(b, "mesa"))) {
                 ambientC = 1.5; snowyBadlands = true; humidityPct = 28.0;
+                waterSurfC = 5.0; waterDeepC = 2.0;
             } else if (hasAnyToken(b, "glacial", "siberian", "tundra", "permafrost", "muskeg", "wintry")
                     || (hasAnyToken(b, "ice") && hasAnyToken(b, "marsh"))
                     || (hasAnyToken(b, "frozen") && hasAnyToken(b, "cliffs"))) {
                 ambientC = hasAnyToken(b, "glacial") ? -8.5 : -5.5;
                 glacial = true; humidityPct = 45.0;
+                waterSurfC = 1.0; waterDeepC = -1.0;
             } else if (hasAnyToken(b, "volcanic", "volcano", "caldera", "obsidian")) {
                 ambientC = 32.5; volcanic = true; humidityPct = 22.0;
+                waterSurfC = 24.0; waterDeepC = 19.0;
             } else if (hasAdjacentTokens(b, "deep", "dark")) {
                 ambientC = 8.0; deepDark = true; specialCave = true; humidityPct = 60.0;
+                waterSurfC = 7.0; waterDeepC = 5.0;
             } else if (hasAdjacentTokens(b, "lush", "caves") || hasAdjacentTokens(b, "underground", "jungle")) {
                 ambientC = 20.0; lushCave = true; specialCave = true; humidityPct = 88.0;
+                waterSurfC = 18.0; waterDeepC = 15.0;
             } else if (hasAnyToken(b, "dripstone")) {
                 ambientC = 13.0; dripstone = true; specialCave = true; humidityPct = 72.0;
+                waterSurfC = 11.0; waterDeepC = 9.0;
             } else if (hasAdjacentTokens(b, "cloud", "forest")) {
                 ambientC = 13.5; humidityPct = 88.0;
+                waterSurfC = 12.0; waterDeepC = 8.0;
             } else if (hasAnyToken(b, "desert", "sands", "dunes")
                     || (hasAnyToken(b, "arid") && hasAnyToken(b, "highlands"))
                     || holder.is(C_IS_DESERT)) {
                 ambientC = 31.5; desert = true; humidityPct = 14.0;
+                waterSurfC = 22.0; waterDeepC = 16.0;
             } else if (holder.is(BiomeTags.IS_BADLANDS) || holder.is(C_IS_BADLANDS)
                     || hasAnyToken(b, "badlands", "mesa", "canyon", "bryce")
                     || hasAdjacentTokens(b, "sandstone", "valley")) {
                 ambientC = 29.5; badlands = true; humidityPct = 20.0;
+                waterSurfC = 21.0; waterDeepC = 15.0;
             } else if (holder.is(BiomeTags.IS_SAVANNA) || holder.is(C_IS_SAVANNA)
                     || hasAnyToken(b, "savanna", "shrubland", "brushland", "scrubland", "steppe", "dryland")) {
                 ambientC = hasAnyToken(b, "hot", "ashen") ? 28.5 : 26.0;
                 savanna = true; acacia = hasAnyToken(b, "savanna"); humidityPct = 32.0;
+                waterSurfC = 20.0; waterDeepC = 14.0;
             } else if (holder.is(BiomeTags.IS_JUNGLE) || hasAnyToken(b, "jungle", "rainforest", "tropical")) {
                 ambientC = 27.5; jungle = true; humidityPct = 88.0;
+                waterSurfC = 23.0; waterDeepC = 16.0;
             } else if (holder.is(C_IS_SWAMP) || hasAnyToken(b, "swamp", "mangrove", "bayou", "bog", "marsh", "mire", "wetland", "orchid")) {
                 ambientC = 22.0; swamp = true; humidityPct = 86.0;
+                waterSurfC = 18.0; waterDeepC = 13.0;
             } else if (hasAnyToken(b, "mushroom", "fungal")) {
                 ambientC = 19.0; mushroom = true; humidityPct = 62.0;
+                waterSurfC = 16.5; waterDeepC = 11.0;
             } else if (hasAnyToken(b, "cherry", "sakura", "lavender", "mystic", "origin")) {
                 ambientC = hasAnyToken(b, "snowy") ? -1.5 : 17.5;
                 cherry = hasAnyToken(b, "cherry", "sakura");
+                waterSurfC = hasAnyToken(b, "snowy") ? 2.5 : 15.5;
+                waterDeepC = hasAnyToken(b, "snowy") ? 0.5 : 9.0;
             } else if (hasAnyToken(b, "alpine", "crag", "summit", "peaks", "yosemite", "emerald", "scarlet", "painted")
                     && rawBiomeTemp < 0.40f) {
                 ambientC = 4.0;
+                waterSurfC = 5.0; waterDeepC = 2.0;
             } else {
                 ambientC = 9.5 + Mth.clamp(rawBiomeTemp, -0.7f, 1.3f) * 13.5;
                 if (holder.is(C_IS_SNOWY) || holder.is(C_IS_ICY)
@@ -623,8 +783,15 @@ public final class TemperatureCatalog {
                 }
                 if (holder.is(C_IS_COLD)) ambientC -= 4.0;
                 if (holder.is(C_IS_HOT) && !savanna) ambientC += 2.5;
-                if (isOceanOrRiver && rawBiomeTemp >= 0.4f) ambientC = Math.min(ambientC, 17.5);
                 if (hasAdjacentTokens(b, "skylands", "summer")) ambientC += 3.5;
+
+                if (isRiver) {
+                    waterSurfC = Mth.clamp(ambientC, 4.0, 22.0);
+                    waterDeepC = Math.max(2.0, waterSurfC - 3.5);
+                } else {
+                    waterSurfC = Mth.clamp(ambientC - 1.0, 2.0, 22.0);
+                    waterDeepC = Math.max(1.0, waterSurfC - 6.0);
+                }
             }
         }
 
@@ -633,8 +800,10 @@ public final class TemperatureCatalog {
                 desert, coldDesert, badlands, snowyBadlands,
                 savanna, jungle, swamp, volcanic, hotSprings,
                 glacial, oasis, deepDark, lushCave, dripstone,
-                specialCave, mushroom, cherry, acacia,
-                isOceanOrRiver, warmRiver, isBeach,
+                saltCave, specialCave, mushroom, cherry, acacia,
+                isOceanOrRiver, warmRiver, warmOcean, lukewarmOcean,
+                coldOcean, frozenOcean, isBeach, skylands,
+                waterSurfC, waterDeepC,
                 soulNether, warpedNether, crimsonNether, basaltNether,
                 infernoNether, visceralNether, crystalNether,
                 endSulfur, endLush, endCrystal, endSmall, endHighlands, endChorus
