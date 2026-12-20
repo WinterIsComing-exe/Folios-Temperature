@@ -1410,7 +1410,7 @@ public final class TemperaturePhysics {
             fireProtSum += getEnchantLevelSafe(level, st, Enchantments.FIRE_PROTECTION);
             if (slots[i] == EquipmentSlot.FEET) {
                 frostWalkerLvl = Math.max(frostWalkerLvl, getEnchantLevelSafe(level, st, Enchantments.FROST_WALKER));
-                if (st.canWalkOnPowderSnow(player)) { powderBoots = true; woolOrLeatherBoots = true; }
+                if (st.canWalkOnPowderedSnow(player)) { powderBoots = true; woolOrLeatherBoots = true; }
             }
             if (slots[i] == EquipmentSlot.HEAD) {
                 respirationLvl = Math.max(respirationLvl, getEnchantLevelSafe(level, st, Enchantments.RESPIRATION));
