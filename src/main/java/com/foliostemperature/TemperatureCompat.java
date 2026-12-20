@@ -8,6 +8,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
@@ -37,6 +38,8 @@ public final class TemperatureCompat {
     private static boolean youkaisFeastsLoaded;
     private static boolean burntLoaded;
     private static boolean alexsMobsLoaded;
+    private static boolean comfortsLoaded;
+    private static boolean starcatcherLoaded;
 
     private static boolean thirstScanDone;
     private static boolean curiosScanDone;
@@ -70,6 +73,8 @@ public final class TemperatureCompat {
     public static boolean isYoukaisFeastsLoaded() { return youkaisFeastsLoaded; }
     public static boolean isBurntLoaded() { return burntLoaded; }
     public static boolean isAlexsMobsLoaded() { return alexsMobsLoaded; }
+    public static boolean isComfortsLoaded() { return comfortsLoaded; }
+    public static boolean isStarcatcherLoaded() { return starcatcherLoaded; }
 
     public static boolean isThirstActive() {
         return thirstLoaded
@@ -116,12 +121,12 @@ public final class TemperatureCompat {
 
         createLoaded = mods.isLoaded("create");
         if (createLoaded) {
-            FoliosTemperature.LOGGER.info("Create detected: Blaze Burners, Steam Engines, Armors & blowing-only Encased Fans enabled.");
+            FoliosTemperature.LOGGER.info("Create detected: Blaze Burners, Steam Engines, Diving Suits, Cardboard & blowing Encased Fans enabled.");
         }
 
         curiosLoaded = mods.isLoaded("curios");
         if (curiosLoaded) {
-            FoliosTemperature.LOGGER.info("Curios API detected: tiered belt lantern warmth enabled.");
+            FoliosTemperature.LOGGER.info("Curios API detected: tiered belt lantern thermal hook enabled (Soul cools, regular warms).");
         }
 
         farmersDelightLoaded = mods.isLoaded("farmersdelight");
@@ -130,6 +135,8 @@ public final class TemperatureCompat {
         youkaisFeastsLoaded = mods.isLoaded("youkaisfeasts");
         burntLoaded = mods.isLoaded("burnt");
         alexsMobsLoaded = mods.isLoaded("alexsmobs");
+        comfortsLoaded = mods.isLoaded("comforts");
+        starcatcherLoaded = mods.isLoaded("starcatcher");
     }
 
     public static String getActiveHooksSummary() {
@@ -146,6 +153,8 @@ public final class TemperatureCompat {
         if (youkaisFeastsLoaded) sb.append("YoukaisFeasts ");
         if (burntLoaded) sb.append("Burnt ");
         if (alexsMobsLoaded) sb.append("AlexsMobs ");
+        if (comfortsLoaded) sb.append("Comforts ");
+        if (starcatcherLoaded) sb.append("Starcatcher ");
         return sb.length() == 0 ? "Vanilla-only" : sb.toString().trim();
     }
 
@@ -165,7 +174,6 @@ public final class TemperatureCompat {
             if (getSeasonCycleTicksMethod != null && getCycleDurationMethod != null) {
                 double cycleTicks = ((Number) getSeasonCycleTicksMethod.invoke(state)).doubleValue();
                 double cycleDur = Math.max(1.0, ((Number) getCycleDurationMethod.invoke(state)).doubleValue());
-                // Peak summer at ~0.375 of cycle, peak winter at ~0.875
                 angle = (((cycleTicks % cycleDur) / cycleDur) - 0.375) * (Math.PI * 2.0);
             } else {
                 Object subObj = getSubSeasonMethod.invoke(state);
@@ -200,7 +208,6 @@ public final class TemperatureCompat {
         return Mth.clamp(0.90 + wave * 0.30, 0.60, 1.20);
     }
 
-    /** Picks the highest-priority Thirst Was Taken attachment deterministically. */
     private static void ensureThirstScanned() {
         if (thirstScanDone || !thirstLoaded) return;
         thirstScanDone = true;
@@ -228,6 +235,8 @@ public final class TemperatureCompat {
 
     public static void applyHeatThirstExhaustion(ServerPlayer player, float amount) {
         if (!thirstLoaded || !FoliosTemperature.TemperatureConfig.COMMON.enableThirstCompat.get() || amount <= 0.0f) return;
+        // Match Thirst Was Taken's own Fire Resistance dehydration protection
+        if (player.hasEffect(MobEffects.FIRE_RESISTANCE)) return;
         ensureThirstScanned();
         if (thirstAttachment == null) return;
         try {
@@ -255,7 +264,7 @@ public final class TemperatureCompat {
 
     /**
      * Polls Thirst Was Taken hydration ratio [0..1] and detects external drink jumps
-     * WITHOUT overwriting a stronger cooling drink buff (fixes vanilla water-bottle downgrade!).
+     * WITHOUT overwriting a stronger cooling drink buff.
      */
     public static double pollThirstRatioAndDrinkCheck(ServerPlayer player,
                                                       TemperatureData.PlayerTempData tempData,
@@ -282,7 +291,8 @@ public final class TemperatureCompat {
                         || (tempData.foodBuffKind == 2 && tempData.foodBuffTicks < 250));
                 double jump = curr - tempData.prevThirstVal;
                 if (canApplyCool && tempData.prevThirstVal >= 0 && jump >= 1.0 && jump <= 12.0) {
-                    tempData.setFoodBuff(2, inRain ? -1.0 : -1.15, 650);
+                    double mult = tempData.bodyTemp >= 38.4 ? 1.5 : 1.0;
+                    tempData.setFoodBuff(2, (inRain ? -1.0 : -1.15) * mult, 650);
                     tempData.setScenarioMoment(inRain ? "rainwater" : "cool_drink", 70);
                     if (tempData.bodyTemp > 38.0) tempData.setComfort(2, 420);
                     TemperatureEffects.whisper(player, tempData,
@@ -295,8 +305,11 @@ public final class TemperatureCompat {
         return 1.0;
     }
 
-    /** Tiered hands-free belt lantern warmth from Curios (Traveler's Lantern: soul/copper/regular). */
-    public static double getCuriosWarmthBonus(ServerPlayer player) {
+    /**
+     * Tiered hands-free belt lantern thermal effect from Curios (Traveler's Lantern).
+     * Option A: Soul lanterns cool (-1.2C), copper warms (+1.5C), regular warms (+1.8C).
+     */
+    public static double getCuriosThermalBonus(ServerPlayer player) {
         if (!curiosLoaded || !FoliosTemperature.TemperatureConfig.COMMON.enableCuriosCompat.get()) return 0.0;
         try {
             if (!curiosScanDone) {
@@ -314,27 +327,30 @@ public final class TemperatureCompat {
             Object invObj = curiosGetEquippedMethod.invoke(handler);
             if (!(invObj instanceof IItemHandler inv)) return 0.0;
 
-            double bonus = 0.0;
+            double bestWarm = 0.0;
+            double bestCool = 0.0;
             for (int i = 0; i < inv.getSlots(); i++) {
                 ItemStack stack = inv.getStackInSlot(i);
                 if (stack.isEmpty()) continue;
                 String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().toLowerCase(Locale.ROOT);
                 if (id.contains("sea_lantern") || id.contains("redstone_torch") || id.contains("jack_o_lantern")) continue;
                 if (id.contains("lantern") || id.contains("torch") || id.contains("hand_warmer")) {
-                    double tier = id.contains("soul") ? 1.0 : (id.contains("copper") ? 1.5 : 1.8);
-                    bonus = Math.max(bonus, tier);
+                    if (id.contains("soul")) {
+                        bestCool = Math.min(bestCool, -1.2);
+                    } else if (id.contains("copper")) {
+                        bestWarm = Math.max(bestWarm, 1.5);
+                    } else {
+                        bestWarm = Math.max(bestWarm, 1.8);
+                    }
                 }
             }
-            return bonus;
+            return Mth.clamp(bestWarm + bestCool, -1.5, 2.0);
         } catch (Throwable ignored) {
             return 0.0;
         }
     }
 
-    /**
-     * Returns rotational speed of a Create Encased Fan (blowing-only check in scanner).
-     * Returns 0.0f if unavailable or stopped.
-     */
+    /** Returns rotational speed of a Create Encased Fan (blowing-only check in scanner). */
     public static float getCreateFanSpeed(ServerLevel level, BlockPos fanPos) {
         if (!isCreateEnabled()) return 0.0f;
         try {
