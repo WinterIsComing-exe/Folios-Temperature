@@ -31,44 +31,63 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 public final class TemperatureData {
-    // Cause flag bitmask (synced to client for diegetic micro-badges & avatar animations)
-    public static final int CF_WET_CHILL      = 1 << 0;
-    public static final int CF_WIND_CHILL     = 1 << 1;
-    public static final int CF_SUN_ARMOR      = 1 << 2;
-    public static final int CF_DEEP_DIVE      = 1 << 3;
-    public static final int CF_AQUIFER        = 1 << 4;
-    public static final int CF_HYDRO_VENT     = 1 << 5;
-    public static final int CF_SAUNA          = 1 << 6;
-    public static final int CF_DIVING_INSUL   = 1 << 7;
-    public static final int CF_RESIDUAL_WARM  = 1 << 8;
-    public static final int CF_RESIDUAL_COOL  = 1 << 9;
-    public static final int CF_HOT_MEAL_FRESH = 1 << 10;
-    public static final int CF_ADRENALINE     = 1 << 11;
-    public static final int CF_STORM_HEARTH   = 1 << 12;
-    public static final int CF_SOUL_COOL      = 1 << 13;
-    public static final int CF_SECOND_WIND    = 1 << 14;
-    public static final int CF_APPETITE_LOSS  = 1 << 15;
-    public static final int CF_STIFF_FINGERS  = 1 << 16;
-    public static final int CF_SPA            = 1 << 17;
-    public static final int CF_RESTED         = 1 << 18;
+    // Cause flag bitmask (authoritative server truth synced for HUD icons, avatar & tooltip)
+    public static final int CF_WET_CHILL       = 1 << 0;
+    public static final int CF_WIND_CHILL      = 1 << 1;
+    public static final int CF_SUN_ARMOR       = 1 << 2;
+    public static final int CF_DEEP_DIVE       = 1 << 3;
+    public static final int CF_AQUIFER         = 1 << 4;
+    public static final int CF_HYDRO_VENT      = 1 << 5;
+    public static final int CF_SAUNA           = 1 << 6;
+    public static final int CF_DIVING_HELMET   = 1 << 7;
+    public static final int CF_DIVING_INSUL    = 1 << 8;
+    public static final int CF_SOUL_COOL       = 1 << 9;
+    public static final int CF_STIFF_FINGERS   = 1 << 10;
+    public static final int CF_HEARTH_WARMTH   = 1 << 11;
+    public static final int CF_HOT_MEAL_FRESH  = 1 << 12;
+    public static final int CF_SHIVERING       = 1 << 13;
+    public static final int CF_SHIVER_SUPPR    = 1 << 14;
+    public static final int CF_SWEATING        = 1 << 15;
+    public static final int CF_AFTERDROP       = 1 << 16;
+    public static final int CF_SPA             = 1 << 17;
+    public static final int CF_ALCOHOL_TIPS    = 1 << 18;
 
-    // 11-category Valheim-style home Comfort bitmask (each category boolean, zero spam stacking)
-    public static final int CB_HEARTH      = 1 << 0;
-    public static final int CB_BED         = 1 << 1;
-    public static final int CB_SOFT_FLOOR  = 1 << 2;
-    public static final int CB_BOOKS       = 1 << 3;
-    public static final int CB_GREENERY    = 1 << 4;
-    public static final int CB_TABLE       = 1 << 5;
-    public static final int CB_WARM_LIGHT  = 1 << 6;
-    public static final int CB_DECOR_MUSIC = 1 << 7;
-    public static final int CB_CHIMNEY     = 1 << 8;
-    public static final int CB_COMPANION   = 1 << 9;
-    public static final int CB_SPA         = 1 << 10;
+    // Compact live cause IDs for ChatScreen hover breakdown (2 bytes total)
+    public static final byte CAUSE_NONE          = 0;
+    public static final byte CAUSE_SUN           = 1;
+    public static final byte CAUSE_CAMPFIRE      = 2;
+    public static final byte CAUSE_FURNACE_STOVE = 3;
+    public static final byte CAUSE_LAVA          = 4;
+    public static final byte CAUSE_TORCH_LIGHT   = 5;
+    public static final byte CAUSE_SHELTER       = 6;
+    public static final byte CAUSE_WARM_GEAR     = 7;
+    public static final byte CAUSE_WARM_DRINK    = 8;
+    public static final byte CAUSE_ACTIVITY      = 9;
+    public static final byte CAUSE_BATH_SAUNA    = 10;
+    public static final byte CAUSE_FAN_HEAT      = 11;
+    public static final byte CAUSE_ANIMALS       = 12;
+    public static final byte CAUSE_FLOOR_WARM    = 13;
+    public static final byte CAUSE_FIRE_HAZARD   = 14;
+
+    public static final byte CAUSE_WIND          = 20;
+    public static final byte CAUSE_WET_EVAP      = 21;
+    public static final byte CAUSE_COLD_WATER    = 22;
+    public static final byte CAUSE_SHADE         = 23;
+    public static final byte CAUSE_ICE           = 24;
+    public static final byte CAUSE_SOUL_FIRE     = 25;
+    public static final byte CAUSE_NIGHT_AIR     = 26;
+    public static final byte CAUSE_ALTITUDE      = 27;
+    public static final byte CAUSE_COOL_DRINK    = 28;
+    public static final byte CAUSE_FAN_COOL      = 29;
+    public static final byte CAUSE_FLOOR_COLD    = 30;
+    public static final byte CAUSE_NETHER_WARD   = 31;
+    public static final byte CAUSE_SNOW_HAZARD   = 32;
+    public static final byte CAUSE_SPICY_SWEAT   = 33;
+    public static final byte CAUSE_CAVE_COOL     = 34;
 
     public static final DeferredRegister<AttachmentType<?>> ATTACHMENT_TYPES =
             DeferredRegister.create(NeoForgeRegistries.ATTACHMENT_TYPES, FoliosTemperature.MODID);
 
-    /** Survives .copyOnDeath() Codec serialization reliably. */
     public static final Map<UUID, Integer> PENDING_DEATH_TIPS = new ConcurrentHashMap<>();
 
     public static final Supplier<AttachmentType<PlayerTempData>> PLAYER_TEMP =
@@ -93,36 +112,31 @@ public final class TemperatureData {
     }
 
     private static void syncToClient(ServerPlayer player, PlayerTempData data, boolean enabled) {
-        int residualActive = Math.max(data.residualWarmthTicks, data.residualCoolthTicks);
         data.lastSyncTick = player.tickCount;
-        data.lastSyncedTemp = data.bodyTemp;
+        data.lastSyncedCore = data.coreTemp;
+        data.lastSyncedSkin = data.skinTemp;
         data.lastSyncedScenario = data.scenarioKey;
         data.lastSyncedEffect = data.effectHintKey;
-        data.lastSyncedEnvBadge = data.envBadgeId;
-        data.lastSyncedComfort = data.comfortTicks > 0 ? data.comfortType : 0;
-        data.lastSyncedFoodKind = data.foodBuffTicks > 0 ? data.foodBuffKind : 0;
         data.lastSyncedAcclim = data.acclimation;
         data.lastSyncedShock = data.shockTicks > 0 ? data.shockSign : 0;
         data.lastSyncedArmorStatus = data.armorStatus;
-        data.lastSyncedFreshAir = data.freshAirTicks > 0;
         data.lastSyncedAlcohol = data.alcoholTicks > 0;
         data.lastSyncedRain = data.cachedInRain;
         data.lastSyncedSnow = data.cachedInSnow;
-        data.lastSyncedStreak = data.comfortStreakActive;
         data.lastSyncedBurning = data.cachedBurningNow;
         data.lastSyncedHotSpring = data.cachedInHotSpring;
         data.lastSyncedInSwim = data.cachedInSwim;
-        data.lastSyncedHomeHearth = data.cachedHomeHearth;
-        data.lastSyncedHuddle = data.cachedHuddleActive;
         data.lastSyncedMeal = data.mealTicks > 0;
-        data.lastSyncedWarmingSuppressed = data.warmingSuppressesDrain;
+        data.lastSyncedWarmFood = data.warmFoodTicks > 0;
+        data.lastSyncedCoolFood = data.coolFoodTicks > 0;
+        data.lastSyncedSpicyPhase = data.spicyTicks > 0 ? data.spicyPhase : 0;
+        data.lastSyncedSuppressColdDrain = data.suppressColdDrain;
         data.lastSyncedEnabled = enabled;
         data.lastSyncedCauseFlags = data.causeFlags;
         data.lastSyncedWaterDepth = data.waterDepth;
         data.lastSyncedEscalation = data.escalationStage;
-        data.lastSyncedResidualActive = residualActive > 0 ? (data.residualWarmthTicks >= data.residualCoolthTicks ? 1 : 2) : 0;
-        data.lastSyncedRested = data.restedTicks > 0;
-        data.lastSyncedComfortScore = data.cachedComfortScore;
+        data.lastSyncedTopWarm = data.topWarmCause;
+        data.lastSyncedTopCool = data.topCoolCause;
 
         int stuffyPct = Mth.clamp((int) Math.round(data.indoorHeatBuildup * 100.0), 0, 100);
         boolean fireRes = player.hasEffect(MobEffects.FIRE_RESISTANCE);
@@ -130,23 +144,25 @@ public final class TemperatureData {
         double coldDrainFactor = data.acclimation < -0.2 ? (1.0 + data.acclimation * 0.25) : 1.0;
 
         PacketDistributor.sendToPlayer(player, new TempSyncPayload(
-                enabled, data.bodyTemp, data.targetTemp, data.wetness, data.ratePerSec,
-                Math.max(0, data.graceTicks), data.lastSyncedComfort, Math.max(0, data.comfortTicks),
-                Math.max(1, data.comfortMaxTicks), Math.max(0, data.bedWarmthTicks),
-                Math.max(0, data.mealTicks), data.lastSyncedFoodKind, Math.max(0, data.foodBuffTicks),
-                Math.max(1, data.foodBuffMaxTicks), stuffyPct, data.envBadgeId, fireRes, conduit,
+                enabled, data.coreTemp, data.skinTemp, data.targetTemp, data.externalWetness,
+                data.waterTempC, data.ratePerSec,
+                Math.max(0, data.graceTicks),
+                Math.max(0, data.bedWarmthTicks), Math.max(1, data.bedWarmthMaxTicks),
+                Math.max(0, data.mealTicks), Math.max(1, data.mealMaxTicks),
+                Math.max(0, data.warmFoodTicks), Math.max(1, data.warmFoodMaxTicks),
+                Math.max(0, data.coolFoodTicks), Math.max(1, data.coolFoodMaxTicks),
+                data.lastSyncedSpicyPhase, Math.max(0, data.spicyTicks), Math.max(1, data.spicyMaxTicks),
+                Math.max(0, data.alcoholTicks), Math.max(1, data.alcoholMaxTicks),
+                stuffyPct, fireRes, conduit,
                 data.scenarioKey == null ? "" : data.scenarioKey,
                 data.effectHintKey == null ? "" : data.effectHintKey,
                 data.acclimation, Math.max(0, data.shockTicks), data.shockSign,
-                data.comfortStreakActive, Math.max(0, data.alcoholTicks), data.armorStatus,
-                Math.max(0, data.freshAirTicks), data.cachedInRain, data.cachedInSnow,
+                data.armorStatus, data.cachedInRain, data.cachedInSnow,
                 TemperatureCompat.isThirstActive(), TemperatureConfig.COMMON.enablePeriodicDamage.get(),
                 data.cachedBurningNow, data.cachedInHotSpring, data.cachedInSwim,
-                data.cachedHomeHearth, data.cachedHuddleActive, coldDrainFactor,
-                data.warmingSuppressesDrain,
+                coldDrainFactor, data.suppressColdDrain,
                 data.causeFlags, Math.max(0, data.waterDepth), data.escalationStage,
-                Math.max(0, residualActive), Math.max(0, data.restedTicks),
-                Math.max(1, data.restedMaxTicks), data.cachedComfortScore));
+                data.topWarmCause, data.topCoolCause));
     }
 
     public static void sendWhisper(ServerPlayer player, String fullKey, int rgb, boolean priority, boolean easterEgg) {
@@ -167,46 +183,49 @@ public final class TemperatureData {
         ctx.enqueueWork(() -> ClientCache.pushWhisper(p.langKey(), p.colorRgb(), p.priority(), p.easterEgg()));
     }
 
-    // ==================== DFU-SAFE PERSISTENT RECORDS ====================
+    // ==================== BACKWARD-SAFE DFU CODECS ====================
 
     public record SaveCore(
-            double bodyTemp, double wetness, int graceTicks, boolean initialized,
-            int foodBuffKind, double foodBuffTemp, int foodBuffTicks, int foodBuffMaxTicks,
-            int spicyPhase2Ticks, int comfortType, int comfortTicks, int comfortMaxTicks,
-            int mealTicks
+            double coreTemp, double skinTemp, double externalWetness, int graceTicks, boolean initialized,
+            double warmFoodTemp, int warmFoodTicks, int warmFoodMaxTicks,
+            double coolFoodTemp, int coolFoodTicks, int coolFoodMaxTicks,
+            int spicyPhase, int spicyTicks, int spicyMaxTicks, int mealTicks
     ) {
         public static final Codec<SaveCore> CODEC = RecordCodecBuilder.create(i -> i.group(
-                Codec.DOUBLE.optionalFieldOf("bodyTemp", TemperatureState.NEUTRAL_C).forGetter(SaveCore::bodyTemp),
-                Codec.DOUBLE.optionalFieldOf("wetness", 0.0).forGetter(SaveCore::wetness),
+                // Keeps "bodyTemp" and "wetness" keys so existing worlds migrate cleanly without reset!
+                Codec.DOUBLE.optionalFieldOf("bodyTemp", TemperatureState.NEUTRAL_C).forGetter(SaveCore::coreTemp),
+                Codec.DOUBLE.optionalFieldOf("skinTemp", TemperatureState.NEUTRAL_SKIN_C).forGetter(SaveCore::skinTemp),
+                Codec.DOUBLE.optionalFieldOf("wetness", 0.0).forGetter(SaveCore::externalWetness),
                 Codec.INT.optionalFieldOf("graceTicks", -1).forGetter(SaveCore::graceTicks),
                 Codec.BOOL.optionalFieldOf("initialized", false).forGetter(SaveCore::initialized),
-                Codec.INT.optionalFieldOf("foodBuffKind", 0).forGetter(SaveCore::foodBuffKind),
-                Codec.DOUBLE.optionalFieldOf("foodBuffTemp", 0.0).forGetter(SaveCore::foodBuffTemp),
-                Codec.INT.optionalFieldOf("foodBuffTicks", 0).forGetter(SaveCore::foodBuffTicks),
-                Codec.INT.optionalFieldOf("foodBuffMaxTicks", 500).forGetter(SaveCore::foodBuffMaxTicks),
-                Codec.INT.optionalFieldOf("spicyPhase2Ticks", 0).forGetter(SaveCore::spicyPhase2Ticks),
-                Codec.INT.optionalFieldOf("comfortType", 0).forGetter(SaveCore::comfortType),
-                Codec.INT.optionalFieldOf("comfortTicks", 0).forGetter(SaveCore::comfortTicks),
-                Codec.INT.optionalFieldOf("comfortMaxTicks", 500).forGetter(SaveCore::comfortMaxTicks),
+                Codec.DOUBLE.optionalFieldOf("warmFoodTemp", 0.0).forGetter(SaveCore::warmFoodTemp),
+                Codec.INT.optionalFieldOf("warmFoodTicks", 0).forGetter(SaveCore::warmFoodTicks),
+                Codec.INT.optionalFieldOf("warmFoodMaxTicks", 900).forGetter(SaveCore::warmFoodMaxTicks),
+                Codec.DOUBLE.optionalFieldOf("coolFoodTemp", 0.0).forGetter(SaveCore::coolFoodTemp),
+                Codec.INT.optionalFieldOf("coolFoodTicks", 0).forGetter(SaveCore::coolFoodTicks),
+                Codec.INT.optionalFieldOf("coolFoodMaxTicks", 900).forGetter(SaveCore::coolFoodMaxTicks),
+                Codec.INT.optionalFieldOf("spicyPhase", 0).forGetter(SaveCore::spicyPhase),
+                Codec.INT.optionalFieldOf("spicyTicks", 0).forGetter(SaveCore::spicyTicks),
+                Codec.INT.optionalFieldOf("spicyMaxTicks", 560).forGetter(SaveCore::spicyMaxTicks),
                 Codec.INT.optionalFieldOf("mealTicks", 0).forGetter(SaveCore::mealTicks)
         ).apply(i, SaveCore::new));
     }
 
     public record SaveExt(
-            int bedWarmthTicks, double roomTempOffset, double indoorHeatBuildup,
-            double acclimation, double recentAmbientAvg, int comfortStreakTicks,
-            int alcoholTicks, int shockTicks, int shockSign,
-            boolean hadColdStress, boolean hadHeatStress,
+            int bedWarmthTicks, int bedWarmthMaxTicks, double roomTempOffset, double indoorHeatBuildup,
+            double acclimation, double recentAmbientAvg, int alcoholTicks, int alcoholMaxTicks,
+            int shockTicks, int shockSign, boolean hadColdStress, boolean hadHeatStress,
             int lastAlertTier, int damageTimer, boolean graceEndedAnnounced
     ) {
         public static final Codec<SaveExt> CODEC = RecordCodecBuilder.create(i -> i.group(
                 Codec.INT.optionalFieldOf("bedWarmthTicks", 0).forGetter(SaveExt::bedWarmthTicks),
+                Codec.INT.optionalFieldOf("bedWarmthMaxTicks", 700).forGetter(SaveExt::bedWarmthMaxTicks),
                 Codec.DOUBLE.optionalFieldOf("roomTempOffset", 0.0).forGetter(SaveExt::roomTempOffset),
                 Codec.DOUBLE.optionalFieldOf("indoorHeatBuildup", 0.0).forGetter(SaveExt::indoorHeatBuildup),
                 Codec.DOUBLE.optionalFieldOf("acclimation", 0.0).forGetter(SaveExt::acclimation),
                 Codec.DOUBLE.optionalFieldOf("recentAmbientAvg", 19.0).forGetter(SaveExt::recentAmbientAvg),
-                Codec.INT.optionalFieldOf("comfortStreakTicks", 0).forGetter(SaveExt::comfortStreakTicks),
                 Codec.INT.optionalFieldOf("alcoholTicks", 0).forGetter(SaveExt::alcoholTicks),
+                Codec.INT.optionalFieldOf("alcoholMaxTicks", 600).forGetter(SaveExt::alcoholMaxTicks),
                 Codec.INT.optionalFieldOf("shockTicks", 0).forGetter(SaveExt::shockTicks),
                 Codec.INT.optionalFieldOf("shockSign", 0).forGetter(SaveExt::shockSign),
                 Codec.BOOL.optionalFieldOf("hadColdStress", false).forGetter(SaveExt::hadColdStress),
@@ -218,24 +237,23 @@ public final class TemperatureData {
     }
 
     public record SaveBio(
-            int residualWarmthTicks, double roomThermalLag, int afterdropTicks,
-            double smoothedOutdoorAmbient, boolean seenColdHint, boolean seenHeatHint,
-            int heartyMealsToday, long lastMealDay, int restedTicks, int restedMaxTicks,
-            int freshCookTicks, boolean seenDeepDiveHint
+            double roomThermalLag, int afterdropTicks, double smoothedOutdoorAmbient,
+            boolean seenColdHint, boolean seenHeatHint, boolean seenDeepDiveHint,
+            boolean seenStuffyHint, boolean seenNetherHint,
+            int heartyMealsToday, long lastMealDay, int freshCookTicks
     ) {
         public static final Codec<SaveBio> CODEC = RecordCodecBuilder.create(i -> i.group(
-                Codec.INT.optionalFieldOf("residualWarmthTicks", 0).forGetter(SaveBio::residualWarmthTicks),
                 Codec.DOUBLE.optionalFieldOf("roomThermalLag", 0.0).forGetter(SaveBio::roomThermalLag),
                 Codec.INT.optionalFieldOf("afterdropTicks", 0).forGetter(SaveBio::afterdropTicks),
                 Codec.DOUBLE.optionalFieldOf("smoothedOutdoorAmbient", 19.0).forGetter(SaveBio::smoothedOutdoorAmbient),
                 Codec.BOOL.optionalFieldOf("seenColdHint", false).forGetter(SaveBio::seenColdHint),
                 Codec.BOOL.optionalFieldOf("seenHeatHint", false).forGetter(SaveBio::seenHeatHint),
+                Codec.BOOL.optionalFieldOf("seenDeepDiveHint", false).forGetter(SaveBio::seenDeepDiveHint),
+                Codec.BOOL.optionalFieldOf("seenStuffyHint", false).forGetter(SaveBio::seenStuffyHint),
+                Codec.BOOL.optionalFieldOf("seenNetherHint", false).forGetter(SaveBio::seenNetherHint),
                 Codec.INT.optionalFieldOf("heartyMealsToday", 0).forGetter(SaveBio::heartyMealsToday),
                 Codec.LONG.optionalFieldOf("lastMealDay", -1L).forGetter(SaveBio::lastMealDay),
-                Codec.INT.optionalFieldOf("restedTicks", 0).forGetter(SaveBio::restedTicks),
-                Codec.INT.optionalFieldOf("restedMaxTicks", 1800).forGetter(SaveBio::restedMaxTicks),
-                Codec.INT.optionalFieldOf("freshCookTicks", 0).forGetter(SaveBio::freshCookTicks),
-                Codec.BOOL.optionalFieldOf("seenDeepDiveHint", false).forGetter(SaveBio::seenDeepDiveHint)
+                Codec.INT.optionalFieldOf("freshCookTicks", 0).forGetter(SaveBio::freshCookTicks)
         ).apply(i, SaveBio::new));
     }
 
@@ -244,35 +262,45 @@ public final class TemperatureData {
     public static final class PlayerTempData {
         public static final Codec<PlayerTempData> CODEC = RecordCodecBuilder.create(i -> i.group(
                 SaveCore.CODEC.optionalFieldOf("core",
-                        new SaveCore(TemperatureState.NEUTRAL_C, 0.0, -1, false, 0, 0.0, 0, 500, 0, 0, 0, 500, 0))
+                        new SaveCore(TemperatureState.NEUTRAL_C, TemperatureState.NEUTRAL_SKIN_C, 0.0, -1, false,
+                                0.0, 0, 900, 0.0, 0, 900, 0, 0, 560, 0))
                         .forGetter(PlayerTempData::toSaveCore),
                 SaveExt.CODEC.optionalFieldOf("ext",
-                        new SaveExt(0, 0.0, 0.0, 0.0, 19.0, 0, 0, 0, 0, false, false, 0, 0, false))
+                        new SaveExt(0, 700, 0.0, 0.0, 0.0, 19.0, 0, 600, 0, 0, false, false, 0, 0, false))
                         .forGetter(PlayerTempData::toSaveExt),
                 SaveBio.CODEC.optionalFieldOf("bio",
-                        new SaveBio(0, 0.0, 0, 19.0, false, false, 0, -1L, 0, 1800, 0, false))
+                        new SaveBio(0.0, 0, 19.0, false, false, false, false, false, 0, -1L, 0))
                         .forGetter(PlayerTempData::toSaveBio)
         ).apply(i, PlayerTempData::new));
 
-        // Persistent core state
-        public double bodyTemp;
+        // 2-Node Persistent Bioheat State
+        public double coreTemp;
+        public double skinTemp;
         public double targetTemp;
-        public double wetness;
+        public double externalWetness;
         public double ratePerSec;
-        public double foodBuffTemp;
         public int graceTicks;
-        public int foodBuffKind;
-        public int foodBuffTicks;
-        public int foodBuffMaxTicks = 500;
-        public int spicyPhase2Ticks;
-        public int comfortType;
-        public int comfortTicks;
-        public int comfortMaxTicks = 500;
-        public int mealTicks;
         public boolean initialized;
 
-        // Persistent extended / physiological state
+        // Independent Food & Drink Polarity + TRPV1 Spicy Phases
+        public double warmFoodTemp;
+        public int warmFoodTicks;
+        public int warmFoodMaxTicks = 900;
+        public double coolFoodTemp;
+        public int coolFoodTicks;
+        public int coolFoodMaxTicks = 900;
+        public int spicyPhase; // 0 none, 1 warm flush, 2 gustatory sweat
+        public int spicyTicks;
+        public int spicyMaxTicks = 560;
+        public int mealTicks;
+        public int mealMaxTicks = 520;
+        public boolean hotMealFresh;
+        public int freshCookTicks;
+        public ResourceLocation lastSmeltedFoodId;
+
+        // Persistent Extended State
         public int bedWarmthTicks;
+        public int bedWarmthMaxTicks = 700;
         public double roomTempOffset;
         public double roomThermalLag;
         public double indoorHeatBuildup;
@@ -280,31 +308,25 @@ public final class TemperatureData {
         public double recentAmbientAvg = 19.0;
         public double smoothedOutdoorAmbient = 19.0;
         public boolean outdoorAmbientSeeded;
-        public int comfortStreakTicks;
         public int alcoholTicks;
+        public int alcoholMaxTicks = 600;
         public int shockTicks;
         public int shockSign;
-        public int residualWarmthTicks;
-        public int residualCoolthTicks;
         public int afterdropTicks;
-        public int freshAirTicks;
         public boolean seenColdHint;
         public boolean seenHeatHint;
         public boolean seenDeepDiveHint;
+        public boolean seenStuffyHint;
+        public boolean seenNetherHint;
         public int heartyMealsToday;
         public long lastMealDay = -1L;
-        public int restedTicks;
-        public int restedMaxTicks = 1800;
-        public int freshCookTicks;
-        public boolean hotMealFresh;
         public boolean hadColdStress;
         public boolean hadHeatStress;
-        public boolean hadSevereStress;
         public int lastAlertTier;
         public int damageTimer;
         public boolean graceEndedAnnounced;
 
-        // Runtime timers & flags
+        // Runtime Timers & Flags
         public int suppressThirstDrinkTicks;
         public int lastRescanTick = -100;
         public int lastBfsTick = -100;
@@ -324,17 +346,15 @@ public final class TemperatureData {
         public double prevThirstVal = -1.0;
         public int coldEscalationTicks;
         public int heatEscalationTicks;
-        public int escalationStage; // 0 none, 1-3 cold mild/friction/severe, 4-6 heat mild/friction/severe
-        public int adrenalineTicks;
-        public int secondWindTicks;
-        public int rainReliefTicks;
+        public int escalationStage;
+        public int adrenalineTicks; // strictly silent server-side!
         public int saunaTicks;
-        public int comfortChargeTicks;
-        public int comfortChargeTarget = 300;
         public int hotSpringSoakTicks;
         public int managedFrostTicks;
         public int causeFlags;
-        public boolean comfortStreakActive;
+        public byte topWarmCause;
+        public byte topCoolCause;
+        public boolean hearthWarmthActive;
         public boolean wasStuffy;
         public boolean corpseRunGrace;
         public boolean wasInWater;
@@ -347,12 +367,9 @@ public final class TemperatureData {
         public boolean prevShivering;
         public boolean prevSweating;
         public boolean prevAnhidrotic;
-        public boolean warmingSuppressesDrain;
-        public boolean prevShelterEnclosed;
-        public boolean prevRoomWarm;
-        public boolean prevRoomCool;
+        public boolean suppressColdDrain;
 
-        // Spatial / Ocean / Cave / Comfort caches
+        // Spatial / Ocean / Cave Caches
         public BlockPos lastScanPos;
         public BlockPos lastBfsPos;
         public ShelterKind shelterKind = ShelterKind.OPEN;
@@ -363,6 +380,7 @@ public final class TemperatureData {
         public double cachedHighVentRatio;
         public double cachedOpeningLeak;
         public double cachedGlassRoof;
+        public double cachedTintedGlassRoof;
         public double cachedGlassWallRatio;
         public double cachedInsulationFactor = 0.55;
         public double cachedThermalMass;
@@ -370,6 +388,8 @@ public final class TemperatureData {
         public double cachedFloorConduction;
         public double cachedWindbreakFactor;
         public int cachedWindDirIdx;
+        public int cachedRoofHits;
+        public int cachedLeafHits;
         public boolean cachedSunShadow;
         public boolean cachedHasShade;
         public boolean cachedHasRoof;
@@ -378,9 +398,7 @@ public final class TemperatureData {
         public boolean cachedInRain;
         public boolean cachedInSnow;
         public boolean cachedChimneyFlue;
-        public boolean cachedHomeHearth;
-        public boolean cachedStormHearth;
-        public boolean cachedOnBisonFur;
+        public boolean cachedEnclosedForPool;
         public boolean cachedOnMetalFloor;
         public boolean cachedOnSunBakedFloor;
         public boolean cachedOnMagma;
@@ -390,7 +408,6 @@ public final class TemperatureData {
         public boolean cachedInHotSpring;
         public boolean cachedInSwim;
         public boolean cachedInWaterCauldron;
-        public boolean cachedHuddleActive;
         public boolean cachedDripstoneCool;
         public boolean cachedWaterfallMist;
         public boolean cachedHasNetherPortal;
@@ -398,33 +415,36 @@ public final class TemperatureData {
         public boolean cachedSauna;
         public boolean cachedWetSponge;
         public boolean cachedAmethystGeode;
-        public boolean cachedJukeboxPlaying;
-        public int cachedComfortScore;
-        public int cachedComfortMask;
         public int waterDepth;
+        public double submersionFrac;
         public boolean aquiferWater;
         public double waterTempC = 20.0;
+        public boolean waterTempSeeded;
         public double hydroVentProx;
         public int cachedSkyLight = 15;
         public int cachedSurfaceYDiff;
-        public int cachedUndergroundZone; // 0 surface, 1 entrance, 2 mid cave, 3 deep crust
+        public int cachedUndergroundZone;
         public double cachedDistantLavaProx;
         public double cachedDistantIceProx;
         public int cachedNearbyPlayers;
-        public int cachedNearbyPets;
+        public double cachedNearbyPets;
         public int cachedNearbyLivestock;
         public int cachedNearbyVillagers;
         public double cachedMobHeat;
         public double cachedMobCool;
         public double cachedMobWind;
 
-        // Radiant & wattage caches (raw pre-saturation sums!)
+        // Radiant & Wattage Caches
         public double rawMildSum;
+        public double rawLampSum;
         public double rawDomesticSum;
         public double rawStrongSum;
         public double rawLavaSum;
+        public double rawLavaOccludedSum;
         public double rawColdSum;
         public double rawSoulColdSum;
+        public double rawMildWatts;
+        public double rawLampWatts;
         public double roomTotalWatts;
         public double cachedCampfireProx;
         public double cachedSoulProx;
@@ -434,7 +454,7 @@ public final class TemperatureData {
         public double cachedMagmaProx;
         public double cachedFanHeat;
         public double cachedFanWind;
-        public int cachedFanKind; // 0 none, 1 hot, 2 water-mist, 3 ice, 4 wind, 5 soul-cool
+        public int cachedFanKind;
         public boolean cachedFurnace;
         public boolean cachedBlastFurnace;
         public boolean cachedSmoker;
@@ -446,11 +466,11 @@ public final class TemperatureData {
         public boolean cachedHeatingCask;
         public boolean cachedIceCrate;
         public boolean cachedSkillet;
-        public boolean cachedBedNearby;
-        public int cachedCozyDecorCount;
 
-        // Armor & enchantment snapshot (cached, dirty flag + 20t)
+        // Armor, Enchantment & Curios Snapshot
         public boolean armorDirty = true;
+        public double curiosWarmCached;
+        public double curiosSoulCoolCached;
         public double armorColdBonus;
         public double armorMetalSunHeat;
         public double armorNetherShield;
@@ -466,57 +486,49 @@ public final class TemperatureData {
         public boolean hasFroststalkerHelmet;
         public boolean hasCrocodileChestplate;
         public boolean hasRoadrunnerBoots;
-        public boolean hasTurtleHelmet;
-        public boolean hasSpikedTurtle;
+        public boolean hasDivingHelmet;
         public boolean hasDivingArmor;
-        public int fireProtSumCached;
         public int frostWalkerLvlCached;
         public int respirationLvlCached;
         public double enchantHeatShield;
-        public double enchantColdComfort;
-        public int armorStatus; // 0 none, 1 insul, 2 sun-heat, 3 nether-ward, 4 frost-gear, 5 heat-gear, 6 sun-shade, 7 soggy, 8 diving
+        public int armorStatus;
 
-        // Scenario keys (short suffix IDs -> client prepends "foliostemperature.scenario.")
+        // Scenario Keys
         public String scenarioKey = "mild_day";
         public String scenarioOverride = "";
         public int scenarioOverrideTicks;
         public String effectHintKey = "";
-        public int envBadgeId;
 
-        // Sync deduplication
-        public double lastSyncedTemp = TemperatureState.NEUTRAL_C;
+        // Sync Deduplication
+        public double lastSyncedCore = TemperatureState.NEUTRAL_C;
+        public double lastSyncedSkin = TemperatureState.NEUTRAL_SKIN_C;
         public double lastSyncedAcclim;
         public String lastSyncedScenario = "";
         public String lastSyncedEffect = "";
-        public int lastSyncedEnvBadge;
-        public int lastSyncedComfort;
-        public int lastSyncedFoodKind;
         public int lastSyncedShock;
         public int lastSyncedArmorStatus;
-        public boolean lastSyncedFreshAir;
         public boolean lastSyncedAlcohol;
         public boolean lastSyncedRain;
         public boolean lastSyncedSnow;
-        public boolean lastSyncedStreak;
         public boolean lastSyncedBurning;
         public boolean lastSyncedHotSpring;
         public boolean lastSyncedInSwim;
-        public boolean lastSyncedHomeHearth;
-        public boolean lastSyncedHuddle;
         public boolean lastSyncedMeal;
-        public boolean lastSyncedWarmingSuppressed;
+        public boolean lastSyncedWarmFood;
+        public boolean lastSyncedCoolFood;
+        public int lastSyncedSpicyPhase;
+        public boolean lastSyncedSuppressColdDrain;
         public boolean lastSyncedEnabled = true;
         public int lastSyncedCauseFlags;
         public int lastSyncedWaterDepth;
         public int lastSyncedEscalation;
-        public int lastSyncedResidualActive;
-        public boolean lastSyncedRested;
-        public int lastSyncedComfortScore;
+        public byte lastSyncedTopWarm;
+        public byte lastSyncedTopCool;
 
         public final Map<String, Integer> flavorCooldowns = new HashMap<>();
         public final Deque<String> recentFlavors = new ArrayDeque<>();
 
-        // Full telemetry snapshot for /temperature debug & /temperature explain
+        // Debug Telemetry (/temperature debug & explain)
         public double dbgBiome;
         public double dbgSeason;
         public double dbgWeatherFront;
@@ -553,38 +565,45 @@ public final class TemperatureData {
         public double dbgAnimalWarmth;
         public double dbgMobEffect;
         public double dbgPerceivedAmbient = 20.0;
+        public double dbgConductance;
         public double lastWindFactor;
 
         public PlayerTempData() {
-            this.bodyTemp = TemperatureState.NEUTRAL_C;
+            this.coreTemp = TemperatureState.NEUTRAL_C;
+            this.skinTemp = TemperatureState.NEUTRAL_SKIN_C;
             this.targetTemp = TemperatureState.NEUTRAL_C;
             this.graceTicks = -1;
-            this.lastSyncedTemp = this.bodyTemp;
+            this.lastSyncedCore = this.coreTemp;
+            this.lastSyncedSkin = this.skinTemp;
         }
 
         public PlayerTempData(SaveCore c, SaveExt e, SaveBio b) {
-            this.bodyTemp = Double.isFinite(c.bodyTemp()) ? Mth.clamp(c.bodyTemp(), 25.0, 45.0) : TemperatureState.NEUTRAL_C;
-            this.targetTemp = this.bodyTemp;
-            this.wetness = Double.isFinite(c.wetness()) ? Mth.clamp(c.wetness(), 0.0, 1.0) : 0.0;
+            this.coreTemp = Double.isFinite(c.coreTemp()) ? Mth.clamp(c.coreTemp(), 25.0, 45.0) : TemperatureState.NEUTRAL_C;
+            this.skinTemp = Double.isFinite(c.skinTemp()) ? Mth.clamp(c.skinTemp(), 4.0, 44.5) : TemperatureState.NEUTRAL_SKIN_C;
+            this.targetTemp = this.coreTemp;
+            this.externalWetness = Double.isFinite(c.externalWetness()) ? Mth.clamp(c.externalWetness(), 0.0, 1.0) : 0.0;
             this.graceTicks = c.graceTicks();
             this.initialized = c.initialized();
-            this.foodBuffKind = c.foodBuffKind();
-            this.foodBuffTemp = Double.isFinite(c.foodBuffTemp()) ? c.foodBuffTemp() : 0.0;
-            this.foodBuffTicks = Math.max(0, c.foodBuffTicks());
-            this.foodBuffMaxTicks = Math.max(1, c.foodBuffMaxTicks());
-            this.spicyPhase2Ticks = Math.max(0, c.spicyPhase2Ticks());
-            this.comfortType = c.comfortType();
-            this.comfortTicks = Math.max(0, c.comfortTicks());
-            this.comfortMaxTicks = Math.max(1, c.comfortMaxTicks());
+            this.warmFoodTemp = Double.isFinite(c.warmFoodTemp()) ? c.warmFoodTemp() : 0.0;
+            this.warmFoodTicks = Math.max(0, c.warmFoodTicks());
+            this.warmFoodMaxTicks = Math.max(1, c.warmFoodMaxTicks());
+            this.coolFoodTemp = Double.isFinite(c.coolFoodTemp()) ? c.coolFoodTemp() : 0.0;
+            this.coolFoodTicks = Math.max(0, c.coolFoodTicks());
+            this.coolFoodMaxTicks = Math.max(1, c.coolFoodMaxTicks());
+            this.spicyPhase = Mth.clamp(c.spicyPhase(), 0, 2);
+            this.spicyTicks = Math.max(0, c.spicyTicks());
+            this.spicyMaxTicks = Math.max(1, c.spicyMaxTicks());
             this.mealTicks = Math.max(0, c.mealTicks());
+            this.mealMaxTicks = Math.max(520, this.mealTicks);
 
             this.bedWarmthTicks = Math.max(0, e.bedWarmthTicks());
+            this.bedWarmthMaxTicks = Math.max(1, e.bedWarmthMaxTicks());
             this.roomTempOffset = Double.isFinite(e.roomTempOffset()) ? Mth.clamp(e.roomTempOffset(), -12.0, 24.0) : 0.0;
             this.indoorHeatBuildup = Double.isFinite(e.indoorHeatBuildup()) ? Mth.clamp(e.indoorHeatBuildup(), 0.0, 1.0) : 0.0;
             this.acclimation = Double.isFinite(e.acclimation()) ? Mth.clamp(e.acclimation(), -1.0, 1.0) : 0.0;
             this.recentAmbientAvg = Double.isFinite(e.recentAmbientAvg()) ? Mth.clamp(e.recentAmbientAvg(), -30.0, 60.0) : 19.0;
-            this.comfortStreakTicks = Math.max(0, e.comfortStreakTicks());
             this.alcoholTicks = Math.max(0, e.alcoholTicks());
+            this.alcoholMaxTicks = Math.max(1, e.alcoholMaxTicks());
             this.shockTicks = Math.max(0, e.shockTicks());
             this.shockSign = Mth.clamp(e.shockSign(), -1, 1);
             this.hadColdStress = e.hadColdStress();
@@ -593,60 +612,62 @@ public final class TemperatureData {
             this.damageTimer = Math.max(0, e.damageTimer());
             this.graceEndedAnnounced = e.graceEndedAnnounced();
 
-            this.residualWarmthTicks = Math.max(0, b.residualWarmthTicks());
             this.roomThermalLag = Double.isFinite(b.roomThermalLag()) ? Mth.clamp(b.roomThermalLag(), -4.0, 5.0) : 0.0;
             this.afterdropTicks = Math.max(0, b.afterdropTicks());
             this.smoothedOutdoorAmbient = Double.isFinite(b.smoothedOutdoorAmbient()) ? Mth.clamp(b.smoothedOutdoorAmbient(), -35.0, 65.0) : 19.0;
             this.outdoorAmbientSeeded = true;
             this.seenColdHint = b.seenColdHint();
             this.seenHeatHint = b.seenHeatHint();
+            this.seenDeepDiveHint = b.seenDeepDiveHint();
+            this.seenStuffyHint = b.seenStuffyHint();
+            this.seenNetherHint = b.seenNetherHint();
             this.heartyMealsToday = Math.max(0, b.heartyMealsToday());
             this.lastMealDay = b.lastMealDay();
-            this.restedTicks = Math.max(0, b.restedTicks());
-            this.restedMaxTicks = Math.max(1, b.restedMaxTicks());
             this.freshCookTicks = Math.max(0, b.freshCookTicks());
-            this.seenDeepDiveHint = b.seenDeepDiveHint();
 
-            this.lastSyncedTemp = this.bodyTemp;
+            this.lastSyncedCore = this.coreTemp;
+            this.lastSyncedSkin = this.skinTemp;
             this.wasStuffy = this.indoorHeatBuildup > 0.72;
         }
 
         private SaveCore toSaveCore() {
-            return new SaveCore(bodyTemp, wetness, graceTicks, initialized,
-                    foodBuffKind, foodBuffTemp, foodBuffTicks, foodBuffMaxTicks,
-                    spicyPhase2Ticks, comfortType, comfortTicks, comfortMaxTicks, mealTicks);
+            return new SaveCore(coreTemp, skinTemp, externalWetness, graceTicks, initialized,
+                    warmFoodTemp, warmFoodTicks, warmFoodMaxTicks,
+                    coolFoodTemp, coolFoodTicks, coolFoodMaxTicks,
+                    spicyPhase, spicyTicks, spicyMaxTicks, mealTicks);
         }
 
         private SaveExt toSaveExt() {
-            return new SaveExt(bedWarmthTicks, roomTempOffset, indoorHeatBuildup,
-                    acclimation, recentAmbientAvg, comfortStreakTicks,
-                    alcoholTicks, shockTicks, shockSign,
-                    hadColdStress, hadHeatStress, lastAlertTier, damageTimer, graceEndedAnnounced);
+            return new SaveExt(bedWarmthTicks, bedWarmthMaxTicks, roomTempOffset, indoorHeatBuildup,
+                    acclimation, recentAmbientAvg, alcoholTicks, alcoholMaxTicks,
+                    shockTicks, shockSign, hadColdStress, hadHeatStress,
+                    lastAlertTier, damageTimer, graceEndedAnnounced);
         }
 
         private SaveBio toSaveBio() {
-            return new SaveBio(residualWarmthTicks, roomThermalLag, afterdropTicks,
-                    smoothedOutdoorAmbient, seenColdHint, seenHeatHint, heartyMealsToday,
-                    lastMealDay, restedTicks, restedMaxTicks, freshCookTicks, seenDeepDiveHint);
+            return new SaveBio(roomThermalLag, afterdropTicks, smoothedOutdoorAmbient,
+                    seenColdHint, seenHeatHint, seenDeepDiveHint, seenStuffyHint, seenNetherHint,
+                    heartyMealsToday, lastMealDay, freshCookTicks);
         }
 
-        public void setComfort(int type, int ticks) {
-            this.comfortType = type;
-            this.comfortTicks = Math.max(this.comfortTicks, ticks);
-            this.comfortMaxTicks = Math.max(this.comfortMaxTicks, this.comfortTicks);
+        public void setWarmFood(double deltaC, int ticks) {
+            if (this.warmFoodTicks > 80 && this.warmFoodTemp > deltaC) {
+                this.warmFoodTicks = Math.max(this.warmFoodTicks, Math.min(this.warmFoodMaxTicks, this.warmFoodTicks + ticks / 3));
+                return;
+            }
+            this.warmFoodTemp = deltaC;
+            this.warmFoodTicks = ticks;
+            this.warmFoodMaxTicks = Math.max(1, ticks);
         }
 
-        public void clearComfort() {
-            this.comfortType = 0;
-            this.comfortTicks = 0;
-            this.comfortMaxTicks = 500;
-        }
-
-        public void setFoodBuff(int kind, double tempDelta, int ticks) {
-            this.foodBuffKind = kind;
-            this.foodBuffTemp = tempDelta;
-            this.foodBuffTicks = ticks;
-            this.foodBuffMaxTicks = Math.max(1, ticks);
+        public void setCoolFood(double deltaC, int ticks) {
+            if (this.coolFoodTicks > 80 && this.coolFoodTemp < deltaC) {
+                this.coolFoodTicks = Math.max(this.coolFoodTicks, Math.min(this.coolFoodMaxTicks, this.coolFoodTicks + ticks / 3));
+                return;
+            }
+            this.coolFoodTemp = deltaC;
+            this.coolFoodTicks = ticks;
+            this.coolFoodMaxTicks = Math.max(1, ticks);
         }
 
         public void setScenarioMoment(String keySuffix, int ticks) {
@@ -674,18 +695,16 @@ public final class TemperatureData {
                 mealTicks--;
                 if (mealTicks == 0) hotMealFresh = false;
             }
-            if (freshCookTicks > 0) freshCookTicks--;
-            if (residualWarmthTicks > 0) residualWarmthTicks--;
-            if (residualCoolthTicks > 0) residualCoolthTicks--;
+            if (freshCookTicks > 0) {
+                freshCookTicks--;
+                if (freshCookTicks == 0) lastSmeltedFoodId = null;
+            }
             if (afterdropTicks > 0) afterdropTicks--;
             if (adrenalineTicks > 0) adrenalineTicks--;
-            if (secondWindTicks > 0) secondWindTicks--;
-            if (rainReliefTicks > 0) rainReliefTicks--;
             if (shockTicks > 0) {
                 shockTicks--;
                 if (shockTicks == 0) shockSign = 0;
             }
-            if (freshAirTicks > 0) freshAirTicks--;
             if (suppressThirstDrinkTicks > 0) suppressThirstDrinkTicks--;
             if (shakeWindowTicks > 0) {
                 shakeWindowTicks--;
@@ -711,26 +730,22 @@ public final class TemperatureData {
             roomThermalLag = 0.0;
             indoorHeatBuildup = 0.0;
             outdoorAmbientSeeded = false;
+            waterTempSeeded = false;
             wasInWater = false;
             wasInHotSpring = false;
             wasOnFire = false;
             wasStuffy = false;
-            prevShelterEnclosed = false;
-            prevRoomWarm = false;
-            prevRoomCool = false;
+            hearthWarmthActive = false;
             postSwimTicks = 0;
             warmingHandsTicks = 0;
             saunaTicks = 0;
-            comfortChargeTicks = 0;
             hotSpringSoakTicks = 0;
             shakeCount = 0;
             shakeWindowTicks = 0;
             cachedInRain = false;
             cachedInSnow = false;
             cachedChimneyFlue = false;
-            cachedHomeHearth = false;
-            cachedStormHearth = false;
-            cachedOnBisonFur = false;
+            cachedEnclosedForPool = false;
             cachedOnMetalFloor = false;
             cachedOnSunBakedFloor = false;
             cachedOnMagma = false;
@@ -740,24 +755,25 @@ public final class TemperatureData {
             cachedInHotSpring = false;
             cachedInSwim = false;
             cachedInWaterCauldron = false;
-            cachedHuddleActive = false;
             cachedDripstoneCool = false;
             cachedWaterfallMist = false;
             cachedSauna = false;
             cachedWetSponge = false;
             cachedAmethystGeode = false;
-            cachedJukeboxPlaying = false;
             cachedSunShadow = false;
-            cachedComfortScore = 0;
-            cachedComfortMask = 0;
+            cachedRoofHits = 0;
+            cachedLeafHits = 0;
+            cachedTintedGlassRoof = 0.0;
             cachedFanKind = 0;
             cachedFanHeat = 0.0;
             cachedFanWind = 0.0;
             cachedRoomVolume = 64;
             roomTotalWatts = 0.0;
+            rawMildWatts = 0.0;
+            rawLampWatts = 0.0;
             waterDepth = 0;
+            submersionFrac = 0.0;
             aquiferWater = false;
-            waterTempC = 20.0;
             hydroVentProx = 0.0;
             cachedSkyLight = 15;
             cachedSurfaceYDiff = 0;
@@ -765,9 +781,11 @@ public final class TemperatureData {
             cachedDistantLavaProx = 0.0;
             cachedDistantIceProx = 0.0;
             rawMildSum = 0.0;
+            rawLampSum = 0.0;
             rawDomesticSum = 0.0;
             rawStrongSum = 0.0;
             rawLavaSum = 0.0;
+            rawLavaOccludedSum = 0.0;
             rawColdSum = 0.0;
             rawSoulColdSum = 0.0;
             cachedCampfireProx = 0.0;
@@ -789,49 +807,49 @@ public final class TemperatureData {
             cachedSkillet = false;
             cachedHasNetherPortal = false;
             cachedHasLitHeatSource = false;
-            cachedBedNearby = false;
-            cachedCozyDecorCount = 0;
             cachedMobHeat = 0.0;
             cachedMobCool = 0.0;
             cachedMobWind = 0.0;
             cachedNearbyVillagers = 0;
-            warmingSuppressesDrain = false;
+            cachedNearbyPets = 0.0;
+            suppressColdDrain = false;
         }
 
         public void resetVolatileOnDeath() {
-            bodyTemp = TemperatureState.NEUTRAL_C;
+            coreTemp = TemperatureState.NEUTRAL_C;
+            skinTemp = TemperatureState.NEUTRAL_SKIN_C;
             targetTemp = TemperatureState.NEUTRAL_C;
             ratePerSec = 0.0;
-            wetness = 0.0;
-            foodBuffTemp = 0.0;
-            foodBuffTicks = 0;
-            foodBuffMaxTicks = 500;
-            foodBuffKind = 0;
+            externalWetness = 0.0;
+            warmFoodTemp = 0.0;
+            warmFoodTicks = 0;
+            warmFoodMaxTicks = 900;
+            coolFoodTemp = 0.0;
+            coolFoodTicks = 0;
+            coolFoodMaxTicks = 900;
+            spicyPhase = 0;
+            spicyTicks = 0;
+            spicyMaxTicks = 560;
             mealTicks = 0;
+            mealMaxTicks = 520;
             hotMealFresh = false;
-            spicyPhase2Ticks = 0;
-            clearComfort();
-            comfortStreakTicks = 0;
-            comfortStreakActive = false;
+            freshCookTicks = 0;
+            lastSmeltedFoodId = null;
             bedWarmthTicks = 0;
-            residualWarmthTicks = 0;
-            residualCoolthTicks = 0;
+            bedWarmthMaxTicks = 700;
             afterdropTicks = 0;
             alcoholTicks = 0;
+            alcoholMaxTicks = 600;
             shockTicks = 0;
             shockSign = 0;
-            freshAirTicks = 0;
             coldEscalationTicks = 0;
             heatEscalationTicks = 0;
             escalationStage = 0;
             adrenalineTicks = 0;
-            secondWindTicks = 0;
-            rainReliefTicks = 0;
-            restedTicks = 0;
-            restedMaxTicks = 1800;
-            freshCookTicks = 0;
             managedFrostTicks = 0;
             causeFlags = 0;
+            topWarmCause = CAUSE_NONE;
+            topCoolCause = CAUSE_NONE;
             acclimation *= 0.25;
             prevShivering = false;
             prevSweating = false;
@@ -841,7 +859,6 @@ public final class TemperatureData {
             prevThirstVal = -1.0;
             hadColdStress = false;
             hadHeatStress = false;
-            hadSevereStress = false;
             graceEndedAnnounced = false;
             globalWhisperCd = 0;
             flavorCooldowns.clear();
@@ -850,9 +867,7 @@ public final class TemperatureData {
             scenarioOverrideTicks = 0;
             scenarioKey = "mild_day";
             effectHintKey = "";
-            envBadgeId = 0;
             lastSleepPos = null;
-            // Critical fix: fresh ServerPlayer resets tickCount to 0 on respawn!
             lastRescanTick = -100;
             lastBfsTick = -100;
             lastArmorTick = -100;
@@ -864,44 +879,53 @@ public final class TemperatureData {
         }
     }
 
-    // ==================== PROTOCOL "9" PAYLOADS (45 SYNC FIELDS) ====================
+    // ==================== PROTOCOL "10" PAYLOADS ====================
 
     public record TempSyncPayload(
-            boolean modEnabled, double bodyTemp, double targetTemp, double wetness, double ratePerSec,
-            int graceTicks, int comfortType, int comfortTicks, int comfortMaxTicks,
-            int bedWarmthTicks, int mealTicks, int foodBuffKind, int foodBuffTicks, int foodBuffMaxTicks,
-            int stuffyLevel, int envBadgeId, boolean fireResActive, boolean conduitActive,
+            boolean modEnabled, double coreTemp, double skinTemp, double targetTemp,
+            double externalWetness, double waterTempC, double ratePerSec,
+            int graceTicks, int bedWarmthTicks, int bedWarmthMaxTicks,
+            int mealTicks, int mealMaxTicks,
+            int warmFoodTicks, int warmFoodMaxTicks,
+            int coolFoodTicks, int coolFoodMaxTicks,
+            int spicyPhase, int spicyTicks, int spicyMaxTicks,
+            int alcoholTicks, int alcoholMaxTicks,
+            int stuffyLevel, boolean fireResActive, boolean conduitActive,
             String scenarioKey, String effectHintKey,
             double acclimation, int shockTicks, int shockSign,
-            boolean comfortStreakActive, int alcoholTicks, int armorStatus,
-            int freshAirTicks, boolean inRain, boolean inSnow,
+            int armorStatus, boolean inRain, boolean inSnow,
             boolean thirstLoaded, boolean periodicDamageEnabled,
             boolean burningNow, boolean inHotSpring, boolean inSwim,
-            boolean homeHearth, boolean huddleActive, double coldDrainFactor,
-            boolean warmingSuppressesDrain,
+            double coldDrainFactor, boolean suppressColdDrain,
             int causeFlags, int waterDepth, int escalationStage,
-            int residualTicks, int restedTicks, int restedMaxTicks, int comfortScore
+            byte topWarmCause, byte topCoolCause
     ) implements CustomPacketPayload {
         public static final Type<TempSyncPayload> TYPE =
                 new Type<>(ResourceLocation.fromNamespaceAndPath(FoliosTemperature.MODID, "temp_sync"));
         public static final StreamCodec<FriendlyByteBuf, TempSyncPayload> STREAM_CODEC = StreamCodec.of(
                 (b, p) -> {
                     b.writeBoolean(p.modEnabled());
-                    b.writeDouble(p.bodyTemp());
+                    b.writeDouble(p.coreTemp());
+                    b.writeDouble(p.skinTemp());
                     b.writeDouble(p.targetTemp());
-                    b.writeDouble(p.wetness());
+                    b.writeDouble(p.externalWetness());
+                    b.writeDouble(p.waterTempC());
                     b.writeDouble(p.ratePerSec());
                     b.writeVarInt(p.graceTicks());
-                    b.writeVarInt(p.comfortType());
-                    b.writeVarInt(p.comfortTicks());
-                    b.writeVarInt(p.comfortMaxTicks());
                     b.writeVarInt(p.bedWarmthTicks());
+                    b.writeVarInt(p.bedWarmthMaxTicks());
                     b.writeVarInt(p.mealTicks());
-                    b.writeVarInt(p.foodBuffKind());
-                    b.writeVarInt(p.foodBuffTicks());
-                    b.writeVarInt(p.foodBuffMaxTicks());
+                    b.writeVarInt(p.mealMaxTicks());
+                    b.writeVarInt(p.warmFoodTicks());
+                    b.writeVarInt(p.warmFoodMaxTicks());
+                    b.writeVarInt(p.coolFoodTicks());
+                    b.writeVarInt(p.coolFoodMaxTicks());
+                    b.writeVarInt(p.spicyPhase());
+                    b.writeVarInt(p.spicyTicks());
+                    b.writeVarInt(p.spicyMaxTicks());
+                    b.writeVarInt(p.alcoholTicks());
+                    b.writeVarInt(p.alcoholMaxTicks());
                     b.writeVarInt(p.stuffyLevel());
-                    b.writeVarInt(p.envBadgeId());
                     b.writeBoolean(p.fireResActive());
                     b.writeBoolean(p.conduitActive());
                     b.writeUtf(p.scenarioKey() == null ? "" : p.scenarioKey(), 64);
@@ -909,10 +933,7 @@ public final class TemperatureData {
                     b.writeDouble(p.acclimation());
                     b.writeVarInt(p.shockTicks());
                     b.writeVarInt(p.shockSign());
-                    b.writeBoolean(p.comfortStreakActive());
-                    b.writeVarInt(p.alcoholTicks());
                     b.writeVarInt(p.armorStatus());
-                    b.writeVarInt(p.freshAirTicks());
                     b.writeBoolean(p.inRain());
                     b.writeBoolean(p.inSnow());
                     b.writeBoolean(p.thirstLoaded());
@@ -920,33 +941,32 @@ public final class TemperatureData {
                     b.writeBoolean(p.burningNow());
                     b.writeBoolean(p.inHotSpring());
                     b.writeBoolean(p.inSwim());
-                    b.writeBoolean(p.homeHearth());
-                    b.writeBoolean(p.huddleActive());
                     b.writeDouble(p.coldDrainFactor());
-                    b.writeBoolean(p.warmingSuppressesDrain());
+                    b.writeBoolean(p.suppressColdDrain());
                     b.writeVarInt(p.causeFlags());
                     b.writeVarInt(p.waterDepth());
                     b.writeVarInt(p.escalationStage());
-                    b.writeVarInt(p.residualTicks());
-                    b.writeVarInt(p.restedTicks());
-                    b.writeVarInt(p.restedMaxTicks());
-                    b.writeVarInt(p.comfortScore());
+                    b.writeByte(p.topWarmCause());
+                    b.writeByte(p.topCoolCause());
                 },
                 b -> new TempSyncPayload(
-                        b.readBoolean(), b.readDouble(), b.readDouble(), b.readDouble(), b.readDouble(),
-                        b.readVarInt(), b.readVarInt(), b.readVarInt(), b.readVarInt(),
-                        b.readVarInt(), b.readVarInt(), b.readVarInt(), b.readVarInt(), b.readVarInt(),
-                        b.readVarInt(), b.readVarInt(), b.readBoolean(), b.readBoolean(),
+                        b.readBoolean(), b.readDouble(), b.readDouble(), b.readDouble(),
+                        b.readDouble(), b.readDouble(), b.readDouble(),
+                        b.readVarInt(), b.readVarInt(), b.readVarInt(),
+                        b.readVarInt(), b.readVarInt(),
+                        b.readVarInt(), b.readVarInt(),
+                        b.readVarInt(), b.readVarInt(),
+                        b.readVarInt(), b.readVarInt(), b.readVarInt(),
+                        b.readVarInt(), b.readVarInt(),
+                        b.readVarInt(), b.readBoolean(), b.readBoolean(),
                         b.readUtf(64), b.readUtf(64),
                         b.readDouble(), b.readVarInt(), b.readVarInt(),
-                        b.readBoolean(), b.readVarInt(), b.readVarInt(),
                         b.readVarInt(), b.readBoolean(), b.readBoolean(),
                         b.readBoolean(), b.readBoolean(),
                         b.readBoolean(), b.readBoolean(), b.readBoolean(),
-                        b.readBoolean(), b.readBoolean(), b.readDouble(),
-                        b.readBoolean(),
+                        b.readDouble(), b.readBoolean(),
                         b.readVarInt(), b.readVarInt(), b.readVarInt(),
-                        b.readVarInt(), b.readVarInt(), b.readVarInt(), b.readVarInt())
+                        b.readByte(), b.readByte())
         );
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
     }
@@ -970,21 +990,27 @@ public final class TemperatureData {
 
     public static final class ClientCache {
         public static volatile boolean serverModEnabled = true;
-        public static volatile double serverBodyTemp = TemperatureState.NEUTRAL_C;
+        public static volatile double serverCoreTemp = TemperatureState.NEUTRAL_C;
+        public static volatile double serverSkinTemp = TemperatureState.NEUTRAL_SKIN_C;
         public static volatile double serverTargetTemp = TemperatureState.NEUTRAL_C;
-        public static volatile double wetness;
+        public static volatile double externalWetness;
+        public static volatile double waterTempC = 20.0;
         public static volatile double ratePerSec;
         public static volatile int graceTicks;
-        public static volatile int comfortType;
-        public static volatile int comfortTicks;
-        public static volatile int comfortMaxTicks = 500;
         public static volatile int bedWarmthTicks;
+        public static volatile int bedWarmthMaxTicks = 700;
         public static volatile int mealTicks;
-        public static volatile int foodBuffKind;
-        public static volatile int foodBuffTicks;
-        public static volatile int foodBuffMaxTicks = 500;
+        public static volatile int mealMaxTicks = 520;
+        public static volatile int warmFoodTicks;
+        public static volatile int warmFoodMaxTicks = 900;
+        public static volatile int coolFoodTicks;
+        public static volatile int coolFoodMaxTicks = 900;
+        public static volatile int spicyPhase;
+        public static volatile int spicyTicks;
+        public static volatile int spicyMaxTicks = 560;
+        public static volatile int alcoholTicks;
+        public static volatile int alcoholMaxTicks = 600;
         public static volatile int stuffyLevel;
-        public static volatile int envBadgeId;
         public static volatile boolean fireResActive;
         public static volatile boolean conduitActive;
         public static volatile String scenarioKey = "";
@@ -992,10 +1018,7 @@ public final class TemperatureData {
         public static volatile double acclimation;
         public static volatile int shockTicks;
         public static volatile int shockSign;
-        public static volatile boolean comfortStreakActive;
-        public static volatile int alcoholTicks;
         public static volatile int armorStatus;
-        public static volatile int freshAirTicks;
         public static volatile boolean inRain;
         public static volatile boolean inSnow;
         public static volatile boolean thirstLoaded;
@@ -1003,17 +1026,13 @@ public final class TemperatureData {
         public static volatile boolean burningNow;
         public static volatile boolean inHotSpring;
         public static volatile boolean inSwim;
-        public static volatile boolean homeHearth;
-        public static volatile boolean huddleActive;
         public static volatile double coldDrainFactor = 1.0;
-        public static volatile boolean warmingSuppressesDrain;
+        public static volatile boolean suppressColdDrain;
         public static volatile int causeFlags;
         public static volatile int waterDepth;
         public static volatile int escalationStage;
-        public static volatile int residualTicks;
-        public static volatile int restedTicks;
-        public static volatile int restedMaxTicks = 1800;
-        public static volatile int comfortScore;
+        public static volatile byte topWarmCause;
+        public static volatile byte topCoolCause;
 
         public static volatile String whisperKey = "";
         public static volatile int whisperColorRgb = 0xD2DCE8;
@@ -1025,21 +1044,27 @@ public final class TemperatureData {
 
         public static void update(TempSyncPayload p) {
             serverModEnabled = p.modEnabled();
-            serverBodyTemp = p.bodyTemp();
+            serverCoreTemp = p.coreTemp();
+            serverSkinTemp = p.skinTemp();
             serverTargetTemp = p.targetTemp();
-            wetness = p.wetness();
+            externalWetness = p.externalWetness();
+            waterTempC = p.waterTempC();
             ratePerSec = p.ratePerSec();
             graceTicks = p.graceTicks();
-            comfortType = p.comfortType();
-            comfortTicks = p.comfortTicks();
-            comfortMaxTicks = Math.max(1, p.comfortMaxTicks());
             bedWarmthTicks = p.bedWarmthTicks();
+            bedWarmthMaxTicks = Math.max(1, p.bedWarmthMaxTicks());
             mealTicks = p.mealTicks();
-            foodBuffKind = p.foodBuffKind();
-            foodBuffTicks = p.foodBuffTicks();
-            foodBuffMaxTicks = Math.max(1, p.foodBuffMaxTicks());
+            mealMaxTicks = Math.max(1, p.mealMaxTicks());
+            warmFoodTicks = p.warmFoodTicks();
+            warmFoodMaxTicks = Math.max(1, p.warmFoodMaxTicks());
+            coolFoodTicks = p.coolFoodTicks();
+            coolFoodMaxTicks = Math.max(1, p.coolFoodMaxTicks());
+            spicyPhase = p.spicyPhase();
+            spicyTicks = p.spicyTicks();
+            spicyMaxTicks = Math.max(1, p.spicyMaxTicks());
+            alcoholTicks = p.alcoholTicks();
+            alcoholMaxTicks = Math.max(1, p.alcoholMaxTicks());
             stuffyLevel = p.stuffyLevel();
-            envBadgeId = p.envBadgeId();
             fireResActive = p.fireResActive();
             conduitActive = p.conduitActive();
             scenarioKey = p.scenarioKey() == null ? "" : p.scenarioKey();
@@ -1047,10 +1072,7 @@ public final class TemperatureData {
             acclimation = p.acclimation();
             shockTicks = p.shockTicks();
             shockSign = p.shockSign();
-            comfortStreakActive = p.comfortStreakActive();
-            alcoholTicks = p.alcoholTicks();
             armorStatus = p.armorStatus();
-            freshAirTicks = p.freshAirTicks();
             inRain = p.inRain();
             inSnow = p.inSnow();
             thirstLoaded = p.thirstLoaded();
@@ -1058,17 +1080,13 @@ public final class TemperatureData {
             burningNow = p.burningNow();
             inHotSpring = p.inHotSpring();
             inSwim = p.inSwim();
-            homeHearth = p.homeHearth();
-            huddleActive = p.huddleActive();
             coldDrainFactor = p.coldDrainFactor();
-            warmingSuppressesDrain = p.warmingSuppressesDrain();
+            suppressColdDrain = p.suppressColdDrain();
             causeFlags = p.causeFlags();
             waterDepth = p.waterDepth();
             escalationStage = p.escalationStage();
-            residualTicks = p.residualTicks();
-            restedTicks = p.restedTicks();
-            restedMaxTicks = Math.max(1, p.restedMaxTicks());
-            comfortScore = p.comfortScore();
+            topWarmCause = p.topWarmCause();
+            topCoolCause = p.topCoolCause();
             lastUpdateNanos = System.nanoTime();
             received = true;
         }
@@ -1083,21 +1101,27 @@ public final class TemperatureData {
 
         public static void reset() {
             serverModEnabled = true;
-            serverBodyTemp = TemperatureState.NEUTRAL_C;
+            serverCoreTemp = TemperatureState.NEUTRAL_C;
+            serverSkinTemp = TemperatureState.NEUTRAL_SKIN_C;
             serverTargetTemp = TemperatureState.NEUTRAL_C;
-            wetness = 0.0;
+            externalWetness = 0.0;
+            waterTempC = 20.0;
             ratePerSec = 0.0;
             graceTicks = 0;
-            comfortType = 0;
-            comfortTicks = 0;
-            comfortMaxTicks = 500;
             bedWarmthTicks = 0;
+            bedWarmthMaxTicks = 700;
             mealTicks = 0;
-            foodBuffKind = 0;
-            foodBuffTicks = 0;
-            foodBuffMaxTicks = 500;
+            mealMaxTicks = 520;
+            warmFoodTicks = 0;
+            warmFoodMaxTicks = 900;
+            coolFoodTicks = 0;
+            coolFoodMaxTicks = 900;
+            spicyPhase = 0;
+            spicyTicks = 0;
+            spicyMaxTicks = 560;
+            alcoholTicks = 0;
+            alcoholMaxTicks = 600;
             stuffyLevel = 0;
-            envBadgeId = 0;
             fireResActive = false;
             conduitActive = false;
             scenarioKey = "";
@@ -1105,10 +1129,7 @@ public final class TemperatureData {
             acclimation = 0.0;
             shockTicks = 0;
             shockSign = 0;
-            comfortStreakActive = false;
-            alcoholTicks = 0;
             armorStatus = 0;
-            freshAirTicks = 0;
             inRain = false;
             inSnow = false;
             thirstLoaded = false;
@@ -1116,17 +1137,13 @@ public final class TemperatureData {
             burningNow = false;
             inHotSpring = false;
             inSwim = false;
-            homeHearth = false;
-            huddleActive = false;
             coldDrainFactor = 1.0;
-            warmingSuppressesDrain = false;
+            suppressColdDrain = false;
             causeFlags = 0;
             waterDepth = 0;
             escalationStage = 0;
-            residualTicks = 0;
-            restedTicks = 0;
-            restedMaxTicks = 1800;
-            comfortScore = 0;
+            topWarmCause = CAUSE_NONE;
+            topCoolCause = CAUSE_NONE;
             whisperKey = "";
             whisperColorRgb = 0xD2DCE8;
             whisperSeq = 0L;
