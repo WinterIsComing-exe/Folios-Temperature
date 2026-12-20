@@ -18,48 +18,62 @@ import net.neoforged.neoforge.attachment.AttachmentType;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.registries.NeoForgeRegistries;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Isolated soft-compatibility layer.
- * Every optional mod hook is strictly gated on ModList.get().isLoaded(...).
+ * Thread-safe isolated soft-compatibility layer.
+ * All optional mod hooks are strictly gated on ModList.get().isLoaded(...)
+ * and use volatile lazy-cached reflection plus tick-throttled season/curios caches.
  */
 public final class TemperatureCompat {
-    private static boolean sereneLoaded;
-    private static boolean thirstLoaded;
-    private static boolean createLoaded;
-    private static boolean curiosLoaded;
-    private static boolean farmersDelightLoaded;
-    private static boolean brewinLoaded;
-    private static boolean hearthAndHarvestLoaded;
-    private static boolean youkaisFeastsLoaded;
-    private static boolean burntLoaded;
-    private static boolean alexsMobsLoaded;
-    private static boolean comfortsLoaded;
-    private static boolean starcatcherLoaded;
+    public record CuriosThermal(double warmDryBonus, double soulCoolBonus) {
+        public static final CuriosThermal NONE = new CuriosThermal(0.0, 0.0);
+    }
 
-    private static boolean thirstScanDone;
-    private static boolean curiosScanDone;
-    private static boolean createSpeedScanDone;
+    private record SeasonCacheEntry(int levelId, long gameTime, long dayTime, double wave) {}
 
-    private static Method getSeasonStateMethod;
-    private static Method usesSeasonsMethod;
-    private static Method getSubSeasonMethod;
-    private static Method getDayMethod;
-    private static Method getSubSeasonDurationMethod;
-    private static Method getSeasonCycleTicksMethod;
-    private static Method getCycleDurationMethod;
+    private static volatile boolean sereneLoaded;
+    private static volatile boolean thirstLoaded;
+    private static volatile boolean createLoaded;
+    private static volatile boolean curiosLoaded;
+    private static volatile boolean farmersDelightLoaded;
+    private static volatile boolean brewinLoaded;
+    private static volatile boolean hearthAndHarvestLoaded;
+    private static volatile boolean burntLoaded;
+    private static volatile boolean alexsMobsLoaded;
+    private static volatile boolean comfortsLoaded;
+    private static volatile boolean starcatcherLoaded;
 
-    private static AttachmentType<?> thirstAttachment;
-    private static Method thirstAddExhaustion;
-    private static Method thirstGetThirst;
+    private static volatile boolean thirstScanDone;
+    private static volatile boolean curiosScanDone;
+    private static volatile boolean createFanScanDone;
 
-    private static Method curiosGetInvMethod;
-    private static Method curiosGetEquippedMethod;
-    private static Method createFanGetSpeedMethod;
+    private static volatile Method getSeasonStateMethod;
+    private static volatile Method usesSeasonsMethod;
+    private static volatile Method getSubSeasonMethod;
+    private static volatile Method getDayMethod;
+    private static volatile Method getSubSeasonDurationMethod;
+    private static volatile Method getSeasonCycleTicksMethod;
+    private static volatile Method getCycleDurationMethod;
+
+    private static volatile AttachmentType<?> thirstAttachment;
+    private static volatile Method thirstAddExhaustion;
+    private static volatile Method thirstGetThirst;
+
+    private static volatile Method curiosGetInvMethod;
+    private static volatile Method curiosGetEquippedMethod;
+
+    private static volatile Method createFanGetSpeedMethod;
+    private static volatile Field createAirCurrentField;
+    private static volatile Field createPushingField;
+
+    private static final ConcurrentHashMap<ResourceLocation, SeasonCacheEntry> SEASON_CACHE = new ConcurrentHashMap<>();
 
     private TemperatureCompat() {}
 
@@ -70,7 +84,6 @@ public final class TemperatureCompat {
     public static boolean isFarmersDelightLoaded() { return farmersDelightLoaded; }
     public static boolean isBrewinLoaded() { return brewinLoaded; }
     public static boolean isHearthAndHarvestLoaded() { return hearthAndHarvestLoaded; }
-    public static boolean isYoukaisFeastsLoaded() { return youkaisFeastsLoaded; }
     public static boolean isBurntLoaded() { return burntLoaded; }
     public static boolean isAlexsMobsLoaded() { return alexsMobsLoaded; }
     public static boolean isComfortsLoaded() { return comfortsLoaded; }
@@ -90,6 +103,10 @@ public final class TemperatureCompat {
         return sereneLoaded && FoliosTemperature.TemperatureConfig.COMMON.enableSereneSeasonsCompat.get();
     }
 
+    public static void clearSeasonCache() {
+        SEASON_CACHE.clear();
+    }
+
     public static void init() {
         ModList mods = ModList.get();
 
@@ -107,7 +124,7 @@ public final class TemperatureCompat {
                 try { getSubSeasonDurationMethod = stateClass.getMethod("getSubSeasonDuration"); } catch (Throwable ignored) {}
                 try { getSeasonCycleTicksMethod = stateClass.getMethod("getSeasonCycleTicks"); } catch (Throwable ignored) {}
                 try { getCycleDurationMethod = stateClass.getMethod("getCycleDuration"); } catch (Throwable ignored) {}
-                FoliosTemperature.LOGGER.info("Serene Seasons detected: continuous sub-season + solar curve enabled.");
+                FoliosTemperature.LOGGER.info("Serene Seasons detected: cached continuous sub-season + solar curve enabled.");
             } catch (Throwable t) {
                 sereneLoaded = false;
                 FoliosTemperature.LOGGER.warn("Serene Seasons API lookup failed; disabling season compat.");
@@ -116,7 +133,7 @@ public final class TemperatureCompat {
 
         thirstLoaded = mods.isLoaded("thirst");
         if (thirstLoaded) {
-            FoliosTemperature.LOGGER.info("Thirst Was Taken detected: safe hydration hook enabled.");
+            FoliosTemperature.LOGGER.info("Thirst Was Taken detected: heat-sweat hydration hook enabled.");
         }
 
         createLoaded = mods.isLoaded("create");
@@ -126,13 +143,12 @@ public final class TemperatureCompat {
 
         curiosLoaded = mods.isLoaded("curios");
         if (curiosLoaded) {
-            FoliosTemperature.LOGGER.info("Curios API detected: tiered belt lantern thermal hook enabled (Soul cools, regular warms).");
+            FoliosTemperature.LOGGER.info("Curios API detected: cached belt lantern thermal hook enabled (Soul cools, regular warms dry).");
         }
 
         farmersDelightLoaded = mods.isLoaded("farmersdelight");
         brewinLoaded = mods.isLoaded("brewinandchewin");
         hearthAndHarvestLoaded = mods.isLoaded("hearthandharvest");
-        youkaisFeastsLoaded = mods.isLoaded("youkaisfeasts");
         burntLoaded = mods.isLoaded("burnt");
         alexsMobsLoaded = mods.isLoaded("alexsmobs");
         comfortsLoaded = mods.isLoaded("comforts");
@@ -150,7 +166,6 @@ public final class TemperatureCompat {
         if (farmersDelightLoaded) sb.append("FD ");
         if (brewinLoaded) sb.append("B&C ");
         if (hearthAndHarvestLoaded) sb.append("H&H ");
-        if (youkaisFeastsLoaded) sb.append("YoukaisFeasts ");
         if (burntLoaded) sb.append("Burnt ");
         if (alexsMobsLoaded) sb.append("AlexsMobs ");
         if (comfortsLoaded) sb.append("Comforts ");
@@ -158,12 +173,32 @@ public final class TemperatureCompat {
         return sb.length() == 0 ? "Vanilla-only" : sb.toString().trim();
     }
 
-    private static double computeSeasonWave(Level level) {
+    private static double getCachedSeasonWave(Level level) {
         if (!isSereneEnabled() || getSeasonStateMethod == null || getSubSeasonMethod == null) return Double.NaN;
+        ResourceLocation dimKey = level.dimension().location();
+        int levelId = System.identityHashCode(level);
+        long gameTime = level.getGameTime();
+        long dayTime = level.getDayTime();
+
+        SeasonCacheEntry cached = SEASON_CACHE.get(dimKey);
+        if (cached != null
+                && cached.levelId() == levelId
+                && gameTime >= cached.gameTime() && (gameTime - cached.gameTime()) < 60L
+                && Math.abs(dayTime - cached.dayTime()) < 100L) {
+            return cached.wave();
+        }
+
+        double wave = computeSeasonWaveUncached(level);
+        SEASON_CACHE.put(dimKey, new SeasonCacheEntry(levelId, gameTime, dayTime, wave));
+        return wave;
+    }
+
+    private static double computeSeasonWaveUncached(Level level) {
         try {
-            if (usesSeasonsMethod != null) {
-                Object uses = usesSeasonsMethod.invoke(null, level);
-                if (uses instanceof Boolean b && !b) return Double.NaN;
+            Method uses = usesSeasonsMethod;
+            if (uses != null) {
+                Object usesObj = uses.invoke(null, level);
+                if (usesObj instanceof Boolean b && !b) return Double.NaN;
             } else if (level.dimension() != Level.OVERWORLD) {
                 return Double.NaN;
             }
@@ -171,17 +206,21 @@ public final class TemperatureCompat {
             if (state == null) return Double.NaN;
 
             double angle;
-            if (getSeasonCycleTicksMethod != null && getCycleDurationMethod != null) {
-                double cycleTicks = ((Number) getSeasonCycleTicksMethod.invoke(state)).doubleValue();
-                double cycleDur = Math.max(1.0, ((Number) getCycleDurationMethod.invoke(state)).doubleValue());
+            Method cycleTicksM = getSeasonCycleTicksMethod;
+            Method cycleDurM = getCycleDurationMethod;
+            if (cycleTicksM != null && cycleDurM != null) {
+                double cycleTicks = ((Number) cycleTicksM.invoke(state)).doubleValue();
+                double cycleDur = Math.max(1.0, ((Number) cycleDurM.invoke(state)).doubleValue());
                 angle = (((cycleTicks % cycleDur) / cycleDur) - 0.375) * (Math.PI * 2.0);
             } else {
                 Object subObj = getSubSeasonMethod.invoke(state);
                 if (!(subObj instanceof Enum<?> subEnum)) return Double.NaN;
                 double subIndex = subEnum.ordinal();
-                if (getDayMethod != null && getSubSeasonDurationMethod != null) {
-                    double day = ((Number) getDayMethod.invoke(state)).doubleValue();
-                    double subDur = Math.max(1.0, ((Number) getSubSeasonDurationMethod.invoke(state)).doubleValue());
+                Method dayM = getDayMethod;
+                Method subDurM = getSubSeasonDurationMethod;
+                if (dayM != null && subDurM != null) {
+                    double day = ((Number) dayM.invoke(state)).doubleValue();
+                    double subDur = Math.max(1.0, ((Number) subDurM.invoke(state)).doubleValue());
                     subIndex += Mth.clamp((day % subDur) / subDur, 0.0, 0.99);
                 }
                 angle = ((subIndex - 4.5) / 12.0) * (Math.PI * 2.0);
@@ -193,70 +232,78 @@ public final class TemperatureCompat {
         }
     }
 
-    public static double getSeasonAmbientOffset(Level level, double baseBiomeTemp) {
-        double wave = computeSeasonWave(level);
+    /**
+     * Seasonal ambient offset using explicit biome climate flags instead of brittle temp float checks.
+     */
+    public static double getSeasonAmbientOffset(Level level, boolean tropicalOrAridDamped, boolean swampDamped) {
+        double wave = getCachedSeasonWave(level);
         if (!Double.isFinite(wave)) return 0.0;
-        double latDamp = (baseBiomeTemp > 1.3 || (baseBiomeTemp >= 0.93 && baseBiomeTemp <= 0.97)) ? 0.40 : 1.0;
+        double latDamp = tropicalOrAridDamped ? 0.40 : (swampDamped ? 0.60 : 1.0);
         return wave * (wave >= 0 ? 7.5 : 11.5) * latDamp
                 * FoliosTemperature.TemperatureConfig.COMMON.seasonStrength.get();
     }
 
     /** Summer sun hits 1.20x stronger, winter sun hits 0.60x weaker. Returns 1.0 when seasons inactive. */
     public static double getSeasonSolarMultiplier(Level level) {
-        double wave = computeSeasonWave(level);
+        double wave = getCachedSeasonWave(level);
         if (!Double.isFinite(wave)) return 1.0;
         return Mth.clamp(0.90 + wave * 0.30, 0.60, 1.20);
     }
 
     private static void ensureThirstScanned() {
         if (thirstScanDone || !thirstLoaded) return;
-        thirstScanDone = true;
-        AttachmentType<?> best = null;
-        int bestScore = -1;
-        for (Map.Entry<ResourceKey<AttachmentType<?>>, AttachmentType<?>> e : NeoForgeRegistries.ATTACHMENT_TYPES.entrySet()) {
-            ResourceLocation loc = e.getKey().location();
-            if (!loc.getNamespace().equals("thirst")) continue;
-            String path = loc.getPath().toLowerCase(Locale.ROOT);
-            int score = path.equals("player_thirst") || path.equals("thirst_data") ? 100
-                    : (path.equals("thirst") ? 90
-                    : (path.contains("player") && path.contains("thirst") ? 80
-                    : (path.contains("thirst") ? 60
-                    : (path.contains("player") ? 40 : 10))));
-            if (score > bestScore) {
-                bestScore = score;
-                best = e.getValue();
+        synchronized (TemperatureCompat.class) {
+            if (thirstScanDone || !thirstLoaded) return;
+            AttachmentType<?> best = null;
+            int bestScore = -1;
+            for (Map.Entry<ResourceKey<AttachmentType<?>>, AttachmentType<?>> e : NeoForgeRegistries.ATTACHMENT_TYPES.entrySet()) {
+                ResourceLocation loc = e.getKey().location();
+                if (!loc.getNamespace().equals("thirst")) continue;
+                String path = loc.getPath().toLowerCase(Locale.ROOT);
+                int score = path.equals("player_thirst") || path.equals("thirst_data") ? 100
+                        : (path.equals("thirst") ? 90
+                        : (path.contains("player") && path.contains("thirst") ? 80
+                        : (path.contains("thirst") ? 60
+                        : (path.contains("player") ? 40 : 10))));
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = e.getValue();
+                }
             }
-        }
-        thirstAttachment = best;
-        if (thirstAttachment == null) {
-            FoliosTemperature.LOGGER.warn("Thirst Was Taken is installed, but no matching attachment type was found.");
+            thirstAttachment = best;
+            thirstScanDone = true;
+            if (best == null) {
+                FoliosTemperature.LOGGER.warn("Thirst Was Taken is installed, but no matching attachment type was found.");
+            }
         }
     }
 
     public static void applyHeatThirstExhaustion(ServerPlayer player, float amount) {
         if (!thirstLoaded || !FoliosTemperature.TemperatureConfig.COMMON.enableThirstCompat.get() || amount <= 0.0f) return;
-        // Match Thirst Was Taken's own Fire Resistance dehydration protection
         if (player.hasEffect(MobEffects.FIRE_RESISTANCE)) return;
         ensureThirstScanned();
-        if (thirstAttachment == null) return;
+        AttachmentType<?> attach = thirstAttachment;
+        if (attach == null) return;
         try {
-            Object d = player.getData(thirstAttachment);
+            Object d = player.getData(attach);
             if (d == null) return;
-            if (thirstAddExhaustion == null) {
+            Method mAdd = thirstAddExhaustion;
+            if (mAdd == null) {
                 for (Method m : d.getClass().getMethods()) {
                     if ((m.getName().equals("addExhaustion") || m.getName().equals("increaseExhaustion"))
                             && m.getParameterCount() == 1
                             && (m.getParameterTypes()[0] == float.class || m.getParameterTypes()[0] == double.class)) {
+                        mAdd = m;
                         thirstAddExhaustion = m;
                         break;
                     }
                 }
             }
-            if (thirstAddExhaustion != null && thirstAddExhaustion.getDeclaringClass().isInstance(d)) {
-                if (thirstAddExhaustion.getParameterTypes()[0] == double.class) {
-                    thirstAddExhaustion.invoke(d, (double) amount);
+            if (mAdd != null && mAdd.getDeclaringClass().isInstance(d)) {
+                if (mAdd.getParameterTypes()[0] == double.class) {
+                    mAdd.invoke(d, (double) amount);
                 } else {
-                    thirstAddExhaustion.invoke(d, amount);
+                    mAdd.invoke(d, amount);
                 }
             }
         } catch (Throwable ignored) {}
@@ -264,39 +311,43 @@ public final class TemperatureCompat {
 
     /**
      * Polls Thirst Was Taken hydration ratio [0..1] and detects external drink jumps
-     * WITHOUT overwriting a stronger cooling drink buff.
+     * (canteen / hand-cupped water) into the independent cool food channel + skin drop.
      */
     public static double pollThirstRatioAndDrinkCheck(ServerPlayer player,
                                                       TemperatureData.PlayerTempData tempData,
                                                       boolean inRain) {
         if (!thirstLoaded || !FoliosTemperature.TemperatureConfig.COMMON.enableThirstCompat.get()) return 1.0;
         ensureThirstScanned();
-        if (thirstAttachment == null) return 1.0;
+        AttachmentType<?> attach = thirstAttachment;
+        if (attach == null) return 1.0;
         try {
-            Object d = player.getData(thirstAttachment);
+            Object d = player.getData(attach);
             if (d == null) return 1.0;
-            if (thirstGetThirst == null) {
+            Method mGet = thirstGetThirst;
+            if (mGet == null) {
                 for (Method m : d.getClass().getMethods()) {
                     if ((m.getName().equals("getThirst") || m.getName().equals("getThirstLevel")) && m.getParameterCount() == 0) {
+                        mGet = m;
                         thirstGetThirst = m;
                         break;
                     }
                 }
             }
-            if (thirstGetThirst != null && thirstGetThirst.getDeclaringClass().isInstance(d)) {
-                double curr = ((Number) thirstGetThirst.invoke(d)).doubleValue();
+            if (mGet != null && mGet.getDeclaringClass().isInstance(d)) {
+                double curr = ((Number) mGet.invoke(d)).doubleValue();
                 boolean canApplyCool = tempData.loginTicks > 60
                         && tempData.suppressThirstDrinkTicks == 0
-                        && (tempData.foodBuffTicks == 0
-                        || (tempData.foodBuffKind == 2 && tempData.foodBuffTicks < 250));
+                        && tempData.coolFoodTicks < 250;
                 double jump = curr - tempData.prevThirstVal;
                 if (canApplyCool && tempData.prevThirstVal >= 0 && jump >= 1.0 && jump <= 12.0) {
-                    double mult = tempData.bodyTemp >= 38.4 ? 1.5 : 1.0;
-                    tempData.setFoodBuff(2, (inRain ? -1.0 : -1.15) * mult, 650);
-                    tempData.setScenarioMoment(inRain ? "rainwater" : "cool_drink", 70);
-                    if (tempData.bodyTemp > 38.0) tempData.setComfort(2, 420);
-                    TemperatureEffects.whisper(player, tempData,
-                            inRain ? "rainwater_drink" : "cold_drink", 0x6AD4F5, 1200, false, false);
+                    double mult = tempData.coreTemp >= 38.4 ? 1.5 : 1.0;
+                    tempData.setCoolFood((inRain ? -1.0 : -1.15) * mult, 650);
+                    tempData.skinTemp = Mth.clamp(tempData.skinTemp - (inRain ? 1.8 : 2.2), 4.0, 44.5);
+                    if (tempData.coreTemp >= 36.4) {
+                        tempData.setScenarioMoment(inRain ? "rainwater" : "cool_drink", 70);
+                        TemperatureEffects.whisper(player, tempData,
+                                inRain ? "rainwater_drink" : "cold_drink", 0x6AD4F5, 1800, false, false);
+                    }
                 }
                 tempData.prevThirstVal = curr;
                 return Mth.clamp(curr / 20.0, 0.0, 1.0);
@@ -306,72 +357,124 @@ public final class TemperatureCompat {
     }
 
     /**
-     * Tiered hands-free belt lantern thermal effect from Curios (Traveler's Lantern).
-     * Option A: Soul lanterns cool (-1.2C), copper warms (+1.5C), regular warms (+1.8C).
+     * Scans Curios belt lanterns/warmers (called on armorDirty / every 20t, NOT every tick).
+     * Separates dry-only warm bonus (muted underwater) from eerie Soul cooling (active everywhere).
      */
-    public static double getCuriosThermalBonus(ServerPlayer player) {
-        if (!curiosLoaded || !FoliosTemperature.TemperatureConfig.COMMON.enableCuriosCompat.get()) return 0.0;
+    public static CuriosThermal scanCuriosThermal(ServerPlayer player) {
+        if (!curiosLoaded || !FoliosTemperature.TemperatureConfig.COMMON.enableCuriosCompat.get()) {
+            return CuriosThermal.NONE;
+        }
         try {
             if (!curiosScanDone) {
-                curiosScanDone = true;
-                Class<?> api = Class.forName("top.theillusivec4.curios.api.CuriosApi");
-                curiosGetInvMethod = api.getMethod("getCuriosInventory", LivingEntity.class);
+                synchronized (TemperatureCompat.class) {
+                    if (!curiosScanDone) {
+                        Class<?> api = Class.forName("top.theillusivec4.curios.api.CuriosApi");
+                        curiosGetInvMethod = api.getMethod("getCuriosInventory", LivingEntity.class);
+                        curiosScanDone = true;
+                    }
+                }
             }
-            if (curiosGetInvMethod == null) return 0.0;
-            Object optObj = curiosGetInvMethod.invoke(null, player);
-            if (!(optObj instanceof Optional<?> opt) || opt.isEmpty()) return 0.0;
+            Method getInv = curiosGetInvMethod;
+            if (getInv == null) return CuriosThermal.NONE;
+            Object optObj = getInv.invoke(null, player);
+            if (!(optObj instanceof Optional<?> opt) || opt.isEmpty()) return CuriosThermal.NONE;
             Object handler = opt.get();
-            if (curiosGetEquippedMethod == null) {
-                curiosGetEquippedMethod = handler.getClass().getMethod("getEquippedCurios");
+            Method getEq = curiosGetEquippedMethod;
+            if (getEq == null) {
+                getEq = handler.getClass().getMethod("getEquippedCurios");
+                curiosGetEquippedMethod = getEq;
             }
-            Object invObj = curiosGetEquippedMethod.invoke(handler);
-            if (!(invObj instanceof IItemHandler inv)) return 0.0;
+            Object invObj = getEq.invoke(handler);
+            if (!(invObj instanceof IItemHandler inv)) return CuriosThermal.NONE;
 
             double bestWarm = 0.0;
-            double bestCool = 0.0;
+            double bestSoulCool = 0.0;
             for (int i = 0; i < inv.getSlots(); i++) {
                 ItemStack stack = inv.getStackInSlot(i);
                 if (stack.isEmpty()) continue;
                 String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().toLowerCase(Locale.ROOT);
                 if (id.contains("sea_lantern") || id.contains("redstone_torch") || id.contains("jack_o_lantern")) continue;
-                if (id.contains("lantern") || id.contains("torch") || id.contains("hand_warmer")) {
-                    if (id.contains("soul")) {
-                        bestCool = Math.min(bestCool, -1.2);
-                    } else if (id.contains("copper")) {
-                        bestWarm = Math.max(bestWarm, 1.5);
-                    } else {
-                        bestWarm = Math.max(bestWarm, 1.8);
-                    }
+                List<String> tokens = TemperatureCatalog.tokenize(id);
+                boolean isWarmer = TemperatureCatalog.hasAnyToken(tokens, "lantern", "torch")
+                        || TemperatureCatalog.hasAdjacentTokens(tokens, "hand", "warmer");
+                if (!isWarmer) continue;
+                if (TemperatureCatalog.hasAnyToken(tokens, "soul")) {
+                    bestSoulCool = Math.min(bestSoulCool, -1.2);
+                } else if (TemperatureCatalog.hasAnyToken(tokens, "copper")) {
+                    bestWarm = Math.max(bestWarm, 1.5);
+                } else {
+                    bestWarm = Math.max(bestWarm, 1.8);
                 }
             }
-            return Mth.clamp(bestWarm + bestCool, -1.5, 2.0);
+            return new CuriosThermal(Mth.clamp(bestWarm, 0.0, 2.0), Mth.clamp(bestSoulCool, -1.5, 0.0));
         } catch (Throwable ignored) {
-            return 0.0;
+            return CuriosThermal.NONE;
         }
     }
 
-    /** Returns rotational speed of a Create Encased Fan (blowing-only check in scanner). */
-    public static float getCreateFanSpeed(ServerLevel level, BlockPos fanPos) {
+    /**
+     * Returns rotational speed of a Create Encased Fan ONLY if it is actively BLOWING outward.
+     * Suction fans (pushing == false) return 0.0f. Falls back safely if fields differ across versions.
+     */
+    public static float getCreateFanBlowSpeed(ServerLevel level, BlockPos fanPos) {
         if (!isCreateEnabled()) return 0.0f;
         try {
             BlockEntity be = level.getBlockEntity(fanPos);
             if (be == null) return 0.0f;
-            if (!createSpeedScanDone) {
-                createSpeedScanDone = true;
-                for (Method m : be.getClass().getMethods()) {
-                    if (m.getName().equals("getSpeed") && m.getParameterCount() == 0) {
-                        createFanGetSpeedMethod = m;
-                        break;
+            if (!createFanScanDone) {
+                synchronized (TemperatureCompat.class) {
+                    if (!createFanScanDone) {
+                        for (Method m : be.getClass().getMethods()) {
+                            if (m.getName().equals("getSpeed") && m.getParameterCount() == 0) {
+                                createFanGetSpeedMethod = m;
+                                break;
+                            }
+                        }
+                        createAirCurrentField = findFieldRecursive(be.getClass(), "airCurrent");
+                        if (createAirCurrentField != null) {
+                            createPushingField = findFieldRecursive(createAirCurrentField.getType(), "pushing");
+                        }
+                        createFanScanDone = true;
                     }
                 }
             }
-            if (createFanGetSpeedMethod != null && createFanGetSpeedMethod.getDeclaringClass().isInstance(be)) {
-                return ((Number) createFanGetSpeedMethod.invoke(be)).floatValue();
+            Method speedM = createFanGetSpeedMethod;
+            if (speedM == null || !speedM.getDeclaringClass().isInstance(be)) return 0.0f;
+            float absSpeed = Math.abs(((Number) speedM.invoke(be)).floatValue());
+            if (absSpeed < 4.0f) return 0.0f;
+
+            Field acField = createAirCurrentField;
+            Field pushField = createPushingField;
+            if (acField != null && pushField != null && acField.getDeclaringClass().isInstance(be)) {
+                Object ac = acField.get(be);
+                if (ac != null && pushField.getDeclaringClass().isInstance(ac)) {
+                    Object pushingObj = pushField.get(ac);
+                    if (pushingObj instanceof Boolean pushing && !pushing) {
+                        return 0.0f; // suction mode — pulls air away instead of blowing toward player
+                    }
+                }
             }
-            return 0.0f;
+            return absSpeed;
         } catch (Throwable ignored) {
             return 0.0f;
         }
+    }
+
+    private static Field findFieldRecursive(Class<?> type, String name) {
+        Class<?> cur = type;
+        while (cur != null && cur != Object.class) {
+            try {
+                Field f = cur.getField(name);
+                return f;
+            } catch (NoSuchFieldException ignored) {}
+            try {
+                Field f = cur.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (Throwable ignored) {}
+            cur = cur.getSuperclass();
+        }
+        return null;
     }
 
     /** Detects Brewin' And Chewin' Tipsy effect cleanly only when the mod is installed. */
