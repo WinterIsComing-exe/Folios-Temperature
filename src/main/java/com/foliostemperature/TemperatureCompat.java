@@ -196,7 +196,7 @@ public final class TemperatureCompat {
     public static double getSeasonAmbientOffset(Level level, double baseBiomeTemp) {
         double wave = computeSeasonWave(level);
         if (!Double.isFinite(wave)) return 0.0;
-        double latDamp = baseBiomeTemp > 1.3 ? 0.40 : 1.0;
+        double latDamp = (baseBiomeTemp > 1.3 || (baseBiomeTemp >= 0.93 && baseBiomeTemp <= 0.97)) ? 0.40 : 1.0;
         return wave * (wave >= 0 ? 7.5 : 11.5) * latDamp
                 * FoliosTemperature.TemperatureConfig.COMMON.seasonStrength.get();
     }

@@ -31,10 +31,12 @@ import net.minecraft.world.damagesource.DamageTypes;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.projectile.Snowball;
 import net.minecraft.world.entity.projectile.ThrownPotion;
 import net.minecraft.world.entity.projectile.windcharge.AbstractWindCharge;
@@ -49,6 +51,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.PotionItem;
+import net.minecraft.world.item.UseAnim;
 import net.minecraft.world.item.alchemy.PotionContents;
 import net.minecraft.world.item.alchemy.Potions;
 import net.minecraft.world.level.Level;
@@ -71,6 +74,7 @@ import net.neoforged.neoforge.event.entity.living.LivingHealEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerWakeUpEvent;
+import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 
 import java.util.ArrayList;
@@ -106,7 +110,7 @@ public final class TemperatureEffects {
         if (opt.isPresent()) return new DamageSource(opt.get());
         if (!loggedMissingDamageType) {
             loggedMissingDamageType = true;
-            FoliosTemperature.LOGGER.warn("Missing damage_type JSON {} — falling back to vanilla damage source.", key.location());
+            FoliosTemperature.LOGGER.warn("Missing damage_type JSON {}: falling back to vanilla damage source.", key.location());
         }
         return cold ? level.damageSources().freeze() : level.damageSources().onFire();
     }
@@ -121,7 +125,7 @@ public final class TemperatureEffects {
                                        String eggKey, int rgb, double chance, int cooldownTicks) {
         if (!TemperatureConfig.COMMON.enableFlavorAlerts.get()) return false;
         if (!TemperatureConfig.COMMON.enableFunGimmicks.get()) return false;
-        if (data.easterEggCd > 0 || inCombat(player)) return false;
+        if (data.easterEggCd > 0 || data.globalWhisperCd > 0 || inCombat(player)) return false;
         if (data.flavorCooldowns.containsKey(eggKey) || data.recentFlavors.contains(eggKey)) return false;
         if (player.getRandom().nextDouble() >= chance) return false;
 
@@ -307,6 +311,16 @@ public final class TemperatureEffects {
 
     // ==================== FOOD, DRINK, APPETITE & HOT MEAL WINDOW ====================
 
+    private static void setFoodBuffNoDowngrade(PlayerTempData data, int kind, double newDelta, int newTicks) {
+        if (data.foodBuffTicks > 80 && data.foodBuffKind == kind) {
+            if (Math.abs(data.foodBuffTemp) > Math.abs(newDelta)) {
+                data.foodBuffTicks = Math.max(data.foodBuffTicks, Math.min(data.foodBuffMaxTicks, data.foodBuffTicks + newTicks / 3));
+                return;
+            }
+        }
+        data.setFoodBuff(kind, newDelta, newTicks);
+    }
+
     public static void handleItemConsumed(ServerPlayer player, ItemStack stack, PlayerTempData data) {
         if (stack.isEmpty()) return;
         String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().toLowerCase(Locale.ROOT);
@@ -343,7 +357,7 @@ public final class TemperatureEffects {
         if (stack.is(Items.HONEY_BOTTLE)) {
             data.suppressThirstDrinkTicks = 40;
             if (data.bodyTemp < 36.6) {
-                data.setFoodBuff(1, 0.55, 420);
+                setFoodBuffNoDowngrade(data, 1, 0.55, 420);
                 data.setScenarioMoment("warm_honey", 60);
             }
             return;
@@ -354,8 +368,10 @@ public final class TemperatureEffects {
         // Loss of Appetite in Heat Mild+ (-15% saturation on heavy non-cooling/non-soup foods; AppleSkin-safe!)
         FoodProperties food = stack.get(DataComponents.FOOD);
         if (heatMild && TemperatureConfig.COMMON.enablePunishments.get()
-                && food != null && food.nutrition() > 0
-                && tag != ItemTempTag.COOLING && tag != ItemTempTag.WARMING) {
+                && food != null && food.nutrition() >= 4
+                && stack.getUseAnimation() != UseAnim.DRINK
+                && tag != ItemTempTag.COOLING && tag != ItemTempTag.WARMING
+                && tag != ItemTempTag.ALCOHOL) {
             FoodData fd = player.getFoodData();
             float satCut = Math.min(fd.getSaturationLevel(), food.saturation() * 0.15f);
             if (satCut > 0.01f) {
@@ -389,7 +405,7 @@ public final class TemperatureEffects {
             boolean byFire = (data.cachedCampfireProx > 0.30 || data.cachedStoveProx > 0.30)
                     && player.getDeltaMovement().horizontalDistanceSqr() < 0.002;
             int dur = byFire ? 1350 : 900; // +50% fireside tea bonus!
-            data.setFoodBuff(1, 1.40, dur);
+            setFoodBuffNoDowngrade(data, 1, 1.40, dur);
             data.spicyPhase2Ticks = 0;
             if (data.bodyTemp < 36.2) data.setComfort(1, byFire ? 600 : 420);
             data.setScenarioMoment(isDrink ? "warm_tea" : "hot_stew", 80);
@@ -408,7 +424,7 @@ public final class TemperatureEffects {
             double mult = heatMild ? 1.5 : 1.0; // Cooling drinks 1.5x stronger in heat!
             double coolDelta = isBerry ? -0.70 : (isIcy ? -1.50 : -1.35);
             int coolDur = isBerry ? 400 : 900;
-            data.setFoodBuff(2, coolDelta * mult, coolDur);
+            setFoodBuffNoDowngrade(data, 2, coolDelta * mult, coolDur);
             data.spicyPhase2Ticks = 0;
             data.setScenarioMoment(isIcy ? "iced_treat" : (isWaterPotion ? "cool_water" : "cool_drink"), 80);
             if (data.bodyTemp > 38.0) data.setComfort(2, 440);
@@ -494,6 +510,10 @@ public final class TemperatureEffects {
                 data.wasOnFire = false;
                 data.cachedBurningNow = false;
                 data.warmingSuppressesDrain = false;
+                if (data.managedFrostTicks > 0) {
+                    player.setTicksFrozen(0);
+                    data.managedFrostTicks = 0;
+                }
                 clearAllModifiers(player);
                 if (player.tickCount % 20 == 0) TemperatureData.syncToClient(player, data);
                 return;
@@ -579,6 +599,9 @@ public final class TemperatureEffects {
                     || src.is(DamageTypes.STARVE)) {
                 return;
             }
+            if (!(src.getEntity() instanceof LivingEntity) && !(src.getDirectEntity() instanceof Projectile)) {
+                return;
+            }
             if (event.getEntity() instanceof ServerPlayer victim && !victim.isCreative() && !victim.isSpectator()) {
                 TemperatureData.get(victim).adrenalineTicks = 200;
             }
@@ -625,6 +648,8 @@ public final class TemperatureEffects {
         public static void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
             if (event.getEntity() instanceof ServerPlayer player) {
                 clearAllModifiers(player);
+                TemperatureRoomScanner.clearExtra(player.getUUID());
+                TemperaturePhysics.clearExtra(player.getUUID());
                 TemperatureData.PENDING_DEATH_TIPS.remove(player.getUUID());
             }
         }
@@ -659,6 +684,8 @@ public final class TemperatureEffects {
             } else {
                 data.clearSpatialRuntime();
             }
+            TemperatureRoomScanner.clearExtra(player.getUUID());
+            TemperaturePhysics.markNeedsAmbientReseed(player.getUUID());
             TemperatureData.syncToClient(player, data);
         }
 
@@ -667,6 +694,8 @@ public final class TemperatureEffects {
             if (!(event.getEntity() instanceof ServerPlayer player)) return;
             PlayerTempData data = TemperatureData.get(player);
             data.clearSpatialRuntime();
+            TemperatureRoomScanner.clearExtra(player.getUUID());
+            TemperaturePhysics.markNeedsAmbientReseed(player.getUUID());
             data.coldEscalationTicks = 0;
             data.heatEscalationTicks = 0;
             data.adrenalineTicks = 0;
@@ -681,10 +710,14 @@ public final class TemperatureEffects {
             if (!(event.getEntity() instanceof ServerPlayer player)) return;
             if (!event.wakeImmediately() && !event.updateLevel()) {
                 PlayerTempData data = TemperatureData.get(player);
-                data.bodyTemp += (TemperatureState.NEUTRAL_C - data.bodyTemp) * 0.28;
-                data.wetness *= 0.30;
+                boolean warmBedroom = (data.shelterKind == ShelterKind.INDOORS || data.shelterKind == ShelterKind.LARGE_HALL)
+                        && data.cachedHasLitHeatSource;
+                boolean outdoorsCold = data.shelterKind == ShelterKind.OPEN && data.dbgPerceivedAmbient < 6.0;
+                double recoverFrac = warmBedroom ? 0.42 : (outdoorsCold ? 0.12 : 0.28);
+                data.bodyTemp += (TemperatureState.NEUTRAL_C - data.bodyTemp) * recoverFrac;
+                data.wetness *= warmBedroom ? 0.15 : 0.30;
                 data.outdoorAmbientSeeded = false;
-                data.recentAmbientAvg = 19.0;
+                TemperaturePhysics.markNeedsAmbientReseed(player.getUUID());
                 data.prevDayTime = -1L;
                 data.lastBfsPos = null;
 
@@ -782,6 +815,33 @@ public final class TemperatureEffects {
             TemperatureData.syncToClient(player, data);
             event.setCancellationResult(InteractionResult.SUCCESS);
             event.setCanceled(true);
+        }
+
+        private static void invalidateNearbyPlayers(Level level, BlockPos pos) {
+            if (!(level instanceof ServerLevel sl)) return;
+            AABB box = new AABB(pos).inflate(10.0);
+            for (ServerPlayer sp : sl.getEntitiesOfClass(ServerPlayer.class, box)) {
+                PlayerTempData d = TemperatureData.get(sp);
+                if (sp.tickCount - d.lastRescanTick >= 6) {
+                    d.lastRescanTick = sp.tickCount;
+                    d.lastScanPos = null;
+                    d.lastBfsPos = null;
+                }
+            }
+        }
+
+        @SubscribeEvent
+        public static void onBlockPlaced(BlockEvent.EntityPlaceEvent event) {
+            if (event.getEntity() instanceof ServerPlayer) {
+                invalidateNearbyPlayers((Level) event.getLevel(), event.getPos());
+            }
+        }
+
+        @SubscribeEvent
+        public static void onBlockBroken(BlockEvent.BreakEvent event) {
+            if (event.getPlayer() instanceof ServerPlayer) {
+                invalidateNearbyPlayers((Level) event.getLevel(), event.getPos());
+            }
         }
 
         @SubscribeEvent
@@ -1004,7 +1064,9 @@ public final class TemperatureEffects {
                                 new Factor("Acclim", d.dbgAcclimEffect),
                                 new Factor("Pets/Barn", d.dbgAnimalWarmth),
                                 new Factor("Mobs", d.dbgMobEffect),
-                                new Factor("Hazard", d.dbgHazardOffset)
+                                new Factor("Albedo", d.dbgDyedAlbedo),
+                                new Factor("Hazard", d.dbgHazardOffset),
+                                new Factor("FireRescue", TemperaturePhysics.getRescueDelta(player.getUUID()))
                         );
                         ctx.getSource().sendSuccess(() -> Component.literal(String.format(Locale.US,
                                 "[Folio's Temp] Felt: %.1f\u00B0C -> Target: %.1f\u00B0C [%s%s]\n+ Warming: %s\n- Cooling: %s\n%s",
@@ -1096,6 +1158,10 @@ public final class TemperatureEffects {
                                 data.prevShivering = st.isActivelyShivering();
                                 data.prevSweating = val >= sweatThresh && !st.isAnhidrotic();
                                 data.prevAnhidrotic = st.isAnhidrotic();
+                                if (val >= 31.2 && data.managedFrostTicks > 0) {
+                                    player.setTicksFrozen(0);
+                                    data.managedFrostTicks = 0;
+                                }
                                 TemperatureData.syncToClient(player, data);
                                 ctx.getSource().sendSuccess(() -> Component.literal(
                                         String.format(Locale.US, "Set body temperature to %.1f\u00B0C", val)), true);

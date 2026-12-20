@@ -25,6 +25,7 @@ import net.minecraft.world.item.alchemy.PotionContents;
 import net.minecraft.world.item.alchemy.Potions;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CampfireBlock;
@@ -206,11 +207,14 @@ public final class TemperatureCatalog {
         if (b == Blocks.LAVA_CAULDRON) return BK_LAVA_CAULDRON;
         if (b == Blocks.POWDER_SNOW_CAULDRON) return BK_POWDER_SNOW_CAULDRON;
         if (b == Blocks.SOUL_CAMPFIRE) return BK_SOUL_CAMPFIRE;
-        if (b instanceof CampfireBlock) return BK_CAMPFIRE;
+        if (b instanceof CampfireBlock) {
+            String cp = BuiltInRegistries.BLOCK.getKey(b).getPath().toLowerCase(Locale.ROOT);
+            return cp.contains("soul") ? BK_SOUL_CAMPFIRE : BK_CAMPFIRE;
+        }
         if (b == Blocks.SOUL_FIRE) return BK_SOUL_FIRE;
         if (b == Blocks.FIRE) return BK_FIRE;
         if (b == Blocks.MAGMA_BLOCK) return BK_MAGMA;
-        if (b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER) return BK_FURNACE;
+        if (b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER || b instanceof AbstractFurnaceBlock) return BK_FURNACE;
         if (b == Blocks.BREWING_STAND) return BK_BREWING;
         if (b == Blocks.NETHER_PORTAL) return BK_NETHER_PORTAL;
         if (b == Blocks.RESPAWN_ANCHOR) return BK_RESPAWN_ANCHOR;
@@ -219,8 +223,8 @@ public final class TemperatureCatalog {
         if (b == Blocks.JUKEBOX) return BK_JUKEBOX;
         if (b == Blocks.SOUL_TORCH || b == Blocks.SOUL_WALL_TORCH || b == Blocks.SOUL_LANTERN) return BK_SOUL_LIGHT;
         if (state.is(BlockTags.CANDLES)) return BK_CANDLE;
-        if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN || b == Blocks.JACK_O_LANTERN) return BK_MILD_TORCH;
-        if (b == Blocks.GLOWSTONE || b == Blocks.SHROOMLIGHT || b == Blocks.REDSTONE_LAMP) return BK_MILD_LAMP;
+        if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN) return BK_MILD_TORCH;
+        if (b == Blocks.GLOWSTONE || b == Blocks.SHROOMLIGHT || b == Blocks.REDSTONE_LAMP || b == Blocks.JACK_O_LANTERN) return BK_MILD_LAMP;
 
         if (b == Blocks.BLUE_ICE) return BK_BLUE_ICE;
         if (b == Blocks.PACKED_ICE) return BK_PACKED_ICE;
@@ -326,7 +330,8 @@ public final class TemperatureCatalog {
 
     public static boolean isMetalFloorBlock(BlockState floor) {
         Block fb = floor.getBlock();
-        if (fb == Blocks.IRON_BLOCK || fb == Blocks.RAW_IRON_BLOCK || fb == Blocks.NETHERITE_BLOCK
+        if (fb == Blocks.IRON_BLOCK || fb == Blocks.RAW_IRON_BLOCK || fb == Blocks.GOLD_BLOCK
+                || fb == Blocks.RAW_GOLD_BLOCK || fb == Blocks.NETHERITE_BLOCK
                 || fb == Blocks.ANVIL || fb == Blocks.CHIPPED_ANVIL || fb == Blocks.DAMAGED_ANVIL) {
             return true;
         }
@@ -346,6 +351,7 @@ public final class TemperatureCatalog {
 
     public static boolean isInsulatingFloor(BlockState s) {
         if (s.is(BlockTags.WOOL) || s.is(BlockTags.WOOL_CARPETS) || s.is(BlockTags.PLANKS)
+                || s.is(BlockTags.LOGS)
                 || s.is(BlockTags.WOODEN_SLABS) || s.is(BlockTags.BEDS) || s.is(Blocks.HAY_BLOCK)
                 || s.is(Blocks.MOSS_BLOCK) || s.is(Blocks.MOSS_CARPET)) {
             return true;
@@ -500,7 +506,8 @@ public final class TemperatureCatalog {
 
     public static boolean isIcyOrChilledFood(List<String> t, String id) {
         if (hasAdjacentTokens(t, "root", "beer") || hasAdjacentTokens(t, "ginger", "beer")) return false;
-        if (hasAdjacentTokens(t, "iced", "tea") || hasAdjacentTokens(t, "iced", "coffee")
+        if (hasAdjacentTokens(t, "iced", "tea") || hasAdjacentTokens(t, "sweet", "tea")
+                || hasAdjacentTokens(t, "iced", "coffee")
                 || hasAdjacentTokens(t, "cold", "brew") || hasAdjacentTokens(t, "ice", "cream")
                 || hasAdjacentTokens(t, "shaved", "ice") || hasAdjacentTokens(t, "big", "popsicle")
                 || hasAdjacentTokens(t, "peach", "tapioca") || hasAdjacentTokens(t, "green", "water")
@@ -509,8 +516,9 @@ public final class TemperatureCatalog {
                 || hasAdjacentTokens(t, "glow", "berry") && hasAnyToken(t, "custard")) {
             return true;
         }
-        return hasAnyToken(t, "iced", "popsicle", "sorbet", "slush", "slushie", "smoothie",
-                "milkshake", "sherbet", "gelato", "granita", "affogato", "snowcone",
+        return hasAnyToken(t, "iced", "frozen", "chilled", "peppermint", "mint", "popsicle", "sorbet",
+                "slush", "slushie", "smoothie", "milkshake", "sherbet", "gelato", "granita", "affogato",
+                "snowcone",
                 "shirayuki", "mizuyokan", "gazpacho", "lassi", "horchata", "kompot", "cucumber",
                 "blueberry", "raspberry", "grape", "grapes")
                 || id.endsWith(":ice");
@@ -520,7 +528,7 @@ public final class TemperatureCatalog {
         return hasAnyToken(t, "chili", "chilli", "curry", "vindaloo", "sambal", "rendang", "spicy",
                 "jalapeno", "habanero", "harissa", "salsa", "wasabi", "sriracha", "tabasco",
                 "cayenne", "jerk", "kimchi", "fiery", "inferno")
-                || (hasAnyToken(t, "pepper") && !hasAnyToken(t, "bell"))
+                || (hasAnyToken(t, "pepper") && !hasAnyToken(t, "bell", "mint"))
                 || hasAdjacentTokens(t, "hot", "sauce")
                 || hasAdjacentTokens(t, "chili", "oil");
     }
@@ -545,7 +553,7 @@ public final class TemperatureCatalog {
     }
 
     public static boolean isAlcoholDrink(List<String> t, String id) {
-        if (isNonAlcoholicRefreshment(t, id)) return false;
+        if (isNonAlcoholicRefreshment(t, id) || hasAnyToken(t, "vinegar")) return false;
         if (hasAdjacentTokens(t, "hard", "cider") || hasAdjacentTokens(t, "bloody", "mary")
                 || hasAdjacentTokens(t, "pale", "jane") || hasAdjacentTokens(t, "dread", "nog")
                 || hasAdjacentTokens(t, "withering", "dross") || hasAdjacentTokens(t, "salty", "folly")
@@ -574,6 +582,9 @@ public final class TemperatureCatalog {
     }
 
     public static boolean isHeartyMeal(ItemStack stack, List<String> t) {
+        if (stack.is(Items.POTATO) || stack.is(Items.POISONOUS_POTATO) || hasAnyToken(t, "poisonous")) {
+            return false;
+        }
         return stack.has(DataComponents.FOOD) && (hasAnyToken(t,
                 "cooked", "steak", "roast", "roasted", "baked", "burger", "pie", "pasta",
                 "pizza", "quiche", "lasagna", "fried", "patty", "ham", "bacon", "sausage",
@@ -606,7 +617,7 @@ public final class TemperatureCatalog {
     public static BiomeClimate classifyBiome(Level level, Holder<Biome> holder, String biomePath,
                                              float rawBiomeTemp, float downfall) {
         List<String> b = tokenize(biomePath);
-        boolean isNether = level.dimension() == Level.NETHER;
+        boolean isNether = level.dimension() == Level.NETHER || level.dimensionType().ultraWarm();
         boolean isEnd = level.dimension() == Level.END;
         boolean isOcean = holder.is(BiomeTags.IS_OCEAN) || hasAnyToken(b, "ocean");
         boolean isRiver = holder.is(BiomeTags.IS_RIVER) || hasAnyToken(b, "river");
