@@ -7,10 +7,11 @@ modId="${mod_id}"
 version="${mod_version}"
 displayName="${mod_name}"
 description='''
-Cozy-yet-real, zero-item, zero-mixin temperature simulation for Minecraft 1.21.1 (SMP & singleplayer).
-Features deep ocean thermoclines, hydrothermal magma vents, flooded aquifers, smooth 3-zone caves,
-Valheim-style Home Comfort & portable Rested buffs, steam saunas, weather fronts, Soul Fire cooling,
-soft 3-stage escalation with combat Adrenaline, and diegetic HUD micro-badges. Safe to add or remove anytime.
+Grounded, zero-item, zero-mixin 2-node bioheat temperature simulation for Minecraft 1.21.1 (SMP & singleplayer).
+Features organic Core+Skin physics, smooth ocean thermoclines & afterdrop, hydrothermal magma vents,
+3D DDA wall occlusion, insulated shelters & steam saunas, Soul Fire cooling, weather fronts,
+alcohol vasodilation, humidity-aware spicy sweating, subtle frost/heat edge vignettes, and native 12x12 pixel-art icons.
+Safe to add or remove anytime.
 '''
 
 [[dependencies.${mod_id}]]
