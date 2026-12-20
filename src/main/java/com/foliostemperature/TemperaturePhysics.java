@@ -1,3 +1,5 @@
+package com.foliostemperature;
+
 import com.foliostemperature.FoliosTemperature.BalancePreset;
 import com.foliostemperature.FoliosTemperature.ItemTempTag;
 import com.foliostemperature.FoliosTemperature.ShelterKind;
@@ -33,6 +35,7 @@ import net.minecraft.world.item.component.DyedItemColor;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
