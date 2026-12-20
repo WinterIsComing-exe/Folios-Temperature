@@ -55,7 +55,7 @@ import static com.foliostemperature.TemperatureData.*;
  * - Chat-open hover tooltips via ScreenEvent.Render.Post
  * - Priority danger alert overwrite protection + narrow-screen clamping
  */
-@EventBusSubscriber(modid = FoliosTemperature.MODID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.MOD)
+@EventBusSubscriber(modid = FoliosTemperature.MODID, value = Dist.CLIENT)
 public final class TemperatureHud {
     private static final int FACE_SIZE = 16;
     private static final int AVATAR_BOX = 18;
