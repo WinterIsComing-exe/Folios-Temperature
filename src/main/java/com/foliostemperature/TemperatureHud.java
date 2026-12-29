@@ -919,24 +919,33 @@ public final class TemperatureHud {
             gfx.fill(hotX + 1, by + BARS_H - 3, hotX + 3, by + BARS_H - 1, argb(225, alpha, 0x3AD46B));
         }
 
-        // Outward side-tick target caret (emerald center tick when recovering safely toward comfort!)
+        // Target marker: white notch across the bar, readable on any fill
         if (TemperatureConfig.CLIENT.showTargetPip.get() && Math.abs(serverGoal - displayTemp) >= 0.4) {
             if (serverGoal >= 36.5 && serverGoal <= 37.4) {
-                int cy = by + BARS_H - 2;
-                if (displayTemp < 36.5) gfx.fill(coldX - 2, cy, coldX, cy + 1, argb(245, alpha, 0x5CE88A));
-                else gfx.fill(hotX + LINE_OUTER_W, cy, hotX + LINE_OUTER_W + 2, cy + 1, argb(245, alpha, 0x5CE88A));
-            } else if (serverGoal < 36.5) {
-                double gf = Mth.clamp((TemperatureState.NEUTRAL_C - serverGoal)
-                        / (TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C), 0.0, 1.0);
-                int gy = by + BARS_H - 2 - Math.round((float) (gf * (BAR_INNER_H - 1)));
-                gfx.fill(coldX - 2, gy, coldX, gy + 1, argb(240, alpha, 0xA8ECFF));
+                drawTargetMarker(gfx, displayTemp < 36.5 ? coldX : hotX, by + BARS_H - 3, 0x80FF20, alpha);
             } else {
-                double gf = Mth.clamp((serverGoal - TemperatureState.NEUTRAL_C)
-                        / (TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C), 0.0, 1.0);
+                boolean cold = serverGoal < 36.5;
+                double span = cold ? TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C
+                        : TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C;
+                double gf = Mth.clamp(Math.abs(serverGoal - TemperatureState.NEUTRAL_C) / span, 0.0, 1.0);
                 int gy = by + BARS_H - 2 - Math.round((float) (gf * (BAR_INNER_H - 1)));
-                gfx.fill(hotX + LINE_OUTER_W, gy, hotX + LINE_OUTER_W + 2, gy + 1, argb(240, alpha, 0xFFC278));
+                drawTargetMarker(gfx, cold ? coldX : hotX, Mth.clamp(gy, by + 2, by + BARS_H - 3), 0xFFFFFF, alpha);
             }
         }
+    }
+
+    /** One 3px row of a bar: highlight, base, shade; a notch every 4th row. */
+    private static void drawBarRow(GuiGraphics gfx, int x, int y, int row, int rgb, double alpha) {
+        if (row % 4 == 3) rgb = TemperatureState.lerpRgb(rgb, 0x000000, 0.28);
+        gfx.fill(x, y, x + 1, y + 1, argb(255, alpha, TemperatureState.lerpRgb(rgb, 0xFFFFFF, 0.42)));
+        gfx.fill(x + 1, y, x + 2, y + 1, argb(255, alpha, rgb));
+        gfx.fill(x + 2, y, x + 3, y + 1, argb(255, alpha, TemperatureState.lerpRgb(rgb, 0x200830, 0.30)));
+    }
+
+    /** Notch inside one frame, so it never bridges the gap between the bars. */
+    private static void drawTargetMarker(GuiGraphics gfx, int x, int y, int rgb, double alpha) {
+        gfx.fill(x, y - 1, x + LINE_OUTER_W, y + 2, argb(255, alpha, 0x000000));
+        gfx.fill(x, y, x + LINE_OUTER_W, y + 1, argb(255, alpha, rgb));
     }
 
     private static int sampleColdGradient(double f) {
