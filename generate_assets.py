@@ -522,16 +522,10 @@ def audit_lang_and_sprites():
     print(f"[Audit] Literal lang keys checked: {len(java_keys)} | Missing in en_us.json: {missing_lang}")
 
 def main():
-    hashes = {}
-    for name, (outline, rows) in SPRITES.items():
-        data = build_outlined_sprite(rows, outline)
-        h = hashlib.sha256(data).hexdigest()[:12]
-        assert h not in hashes, f"Duplicate sprite art detected: {name} == {hashes[h]}"
-        hashes[h] = name
-        write_png(os.path.join(SPRITE_DIR, f"{name}.png"), 12, 12, data)
+    # HUD sprites are now built by generate_icons.py (16x16)
     generate_vignette(os.path.join(GUI_DIR, "frost_vignette.png"), "frost")
     generate_vignette(os.path.join(GUI_DIR, "heat_vignette.png"), "heat")
-    print(f"[OK] Wrote {len(SPRITES)} unique 12x12 JAPPA PNG sprites + 2 radial 256x256 vignettes.")
+    print("[OK] Wrote 2 radial 256x256 vignettes.")
     audit_lang_and_sprites()
 
 if __name__ == "__main__":

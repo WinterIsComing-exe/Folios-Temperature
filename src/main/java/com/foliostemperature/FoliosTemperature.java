@@ -20,7 +20,7 @@ import java.util.List;
 @Mod(FoliosTemperature.MODID)
 public class FoliosTemperature {
     public static final String MODID = "foliostemperature";
-    public static final String PROTOCOL_VERSION = "10";
+    public static final String PROTOCOL_VERSION = "11";
     public static final Logger LOGGER = LoggerFactory.getLogger("FoliosTemperature");
 
     public static final ResourceLocation BREAK_SPEED_ID =
@@ -77,9 +77,9 @@ public class FoliosTemperature {
     }
 
     public enum BalancePreset {
-        COZY(0.75, 0.82, 0.65, 20),
-        BALANCED(1.00, 1.00, 1.00, 15),
-        HARSH(1.30, 1.22, 1.35, 10);
+        COZY(0.75, 0.82, 0.65, 45),
+        BALANCED(1.00, 1.00, 1.00, 30),
+        HARSH(1.30, 1.22, 1.35, 15);
 
         public final double speedScale;
         public final double heatCurveScale;
@@ -291,9 +291,9 @@ public class FoliosTemperature {
                 balancePreset = b.comment("Global difficulty preset: COZY, BALANCED, or HARSH.")
                         .defineEnum("balancePreset", BalancePreset.BALANCED);
                 gracePeriodSeconds = b.comment("Grace seconds on first join (clears immediately on lava/fire/powder snow).")
-                        .defineInRange("gracePeriodSeconds", 15, 0, 300);
+                        .defineInRange("gracePeriodSeconds", 45, 0, 300);
                 corpseRunGraceSeconds = b.comment("Grace seconds on death respawn (clears immediately on lava/fire/powder snow).")
-                        .defineInRange("corpseRunGraceSeconds", 15, 0, 300);
+                        .defineInRange("corpseRunGraceSeconds", 30, 0, 300);
                 tempChangeSpeedMultiplier = b.comment("Global multiplier for thermal conductance speed.")
                         .defineInRange("tempChangeSpeedMultiplier", 1.0, 0.1, 5.0);
                 b.pop();

@@ -178,7 +178,7 @@ public final class TemperatureEffects {
         // Stiff Fingers (suppressed cleanly by silent hostile Adrenaline, Alcohol, or warming by fire)
         double breakMod = 0.0;
         double attackMod = 0.0;
-        if (TemperatureConfig.COMMON.enablePunishments.get() && !data.suppressColdDrain) {
+        if (TemperatureConfig.COMMON.enablePunishments.get() && !data.suppressColdDebuffs) {
             if (data.escalationStage == 3) {
                 breakMod = -0.20;
                 attackMod = -0.10;
@@ -190,8 +190,8 @@ public final class TemperatureEffects {
         setTransientModifier(player, Attributes.ATTACK_SPEED, FoliosTemperature.ATTACK_SPEED_ID, attackMod);
 
         // Hearth Warmth: strictly enclosed + lit heat + recovering 34.0-36.6C + zero heat stress/debuffs!
-        if (data.hearthWarmthActive && player.tickCount % 100 == 0) {
-            if (player.getHealth() < player.getMaxHealth() && player.getFoodData().getFoodLevel() >= 14) {
+        if (data.hearthWarmthActive && !inCombat(player) && player.tickCount % 160 == 0) {
+            if (player.getHealth() < player.getMaxHealth() && player.getFoodData().getFoodLevel() >= 16) {
                 player.heal(1.0f);
             }
         }
@@ -231,12 +231,13 @@ public final class TemperatureEffects {
             double coldAdaptDamp = data.acclimation < -0.2 ? (1.0 + data.acclimation * 0.25) : 1.0;
             float exh = data.escalationStage >= 3 ? 0.014f
                     : (data.escalationStage == 2 ? 0.010f : (player.isSprinting() ? 0.008f : 0.004f));
-            player.causeFoodExhaustion((float) (exh * coldAdaptDamp));
+            double coldRamp = data.coldStressTicks / (double) (preset.rampSeconds * 20);
+            player.causeFoodExhaustion((float) (exh * coldAdaptDamp * Mth.clamp(coldRamp, 0.0, 1.0)));
         }
 
         // Cold Slowness waits until Hypothermia (< 32.8C) after ramp
         if (state.ordinal() <= TemperatureState.HYPOTHERMIA.ordinal() && data.escalationStage >= 2
-                && !data.suppressColdDrain && player.tickCount % 20 == 0) {
+                && !data.suppressColdDebuffs && player.tickCount % 20 == 0) {
             int slowAmp = data.escalationStage >= 3 ? 1 : 0;
             player.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 45, slowAmp, true, false, true));
         }
@@ -246,8 +247,9 @@ public final class TemperatureEffects {
         if (data.coreTemp >= sweatStart && !activelyCooling && !state.isAnhidrotic()) {
             double heatAdaptDamp = data.acclimation > 0.2 ? (1.0 - data.acclimation * 0.20) : 1.0;
             float exh = data.escalationStage >= 5 ? 0.008f : 0.005f;
-            player.causeFoodExhaustion((float) (exh * heatAdaptDamp));
-            TemperatureCompat.applyHeatThirstExhaustion(player, 0.004f);
+            double heatRamp = Mth.clamp(data.heatStressTicks / (double) (preset.rampSeconds * 20), 0.0, 1.0);
+            player.causeFoodExhaustion((float) (exh * heatAdaptDamp * heatRamp));
+            TemperatureCompat.applyHeatThirstExhaustion(player, (float) (0.004 * heatRamp));
         }
 
         if (data.escalationStage >= 5 && player.tickCount % 20 == 0) {
@@ -469,6 +471,8 @@ public final class TemperatureEffects {
                 data.afterdropTicks = 0;
                 data.coldEscalationTicks = 0;
                 data.heatEscalationTicks = 0;
+                data.coldStressTicks = 0;
+                data.heatStressTicks = 0;
                 data.escalationStage = 0;
                 data.adrenalineTicks = 0;
                 data.lastRescanTick = -100;
@@ -572,6 +576,7 @@ public final class TemperatureEffects {
             data.outdoorAmbientSeeded = false;
             data.waterTempSeeded = false;
             data.armorDirty = true;
+            data.mealMaxTicks = Math.max(data.mealMaxTicks, data.mealTicks); // meal bar stays correct after relog
             if (!data.initialized) {
                 data.initialized = true;
                 data.graceTicks = TemperatureConfig.COMMON.gracePeriodSeconds.get() * 20;
@@ -637,6 +642,8 @@ public final class TemperatureEffects {
             TemperatureRoomScanner.clearExtra(player.getUUID());
             data.coldEscalationTicks = 0;
             data.heatEscalationTicks = 0;
+            data.coldStressTicks = 0;
+            data.heatStressTicks = 0;
             data.adrenalineTicks = 0;
             data.scenarioOverride = "";
             data.scenarioOverrideTicks = 0;
@@ -660,6 +667,8 @@ public final class TemperatureEffects {
                 data.shockSign = 0;
                 data.coldEscalationTicks = 0;
                 data.heatEscalationTicks = 0;
+                data.coldStressTicks = 0;
+                data.heatStressTicks = 0;
                 data.outdoorAmbientSeeded = false;
                 data.prevDayTime = -1L;
                 data.lastBfsPos = null;
@@ -866,7 +875,7 @@ public final class TemperatureEffects {
             if (!TemperatureConfig.COMMON.enablePunishments.get()) return;
             if (event.getAmount() > 1.05f) return;
             PlayerTempData data = TemperatureData.get(player);
-            if (data.coreTemp < 32.8 || data.coreTemp >= 40.8) {
+            if ((data.causeFlags & CF_LOW_HEAL) != 0) {
                 event.setAmount(event.getAmount() * 0.5f);
             }
         }
@@ -1062,6 +1071,8 @@ public final class TemperatureEffects {
                                 data.afterdropTicks = 0;
                                 data.coldEscalationTicks = 0;
                                 data.heatEscalationTicks = 0;
+                                data.coldStressTicks = 0;
+                                data.heatStressTicks = 0;
                                 data.escalationStage = 0;
                                 data.lastAlertTier = val < 31.2 ? -1 : (val >= 40.8 ? 1 : 0);
                                 data.prevShivering = st.isActivelyShivering();

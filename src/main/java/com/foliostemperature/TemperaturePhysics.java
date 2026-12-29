@@ -1181,7 +1181,9 @@ public final class TemperaturePhysics {
         if (fireResCap && data.coreTemp > 38.6) coreFlux = Math.min(coreFlux, (38.6 - data.coreTemp) * 160.0);
 
         double oldCore = data.coreTemp;
-        double coreStep = (coreFlux / C_CORE_EFF) * DT * speedScale;
+        // Drifting away from 37C is 20% gentler; recovering and direct hazards run at full speed
+        double driftScale = (!directHazardTouch && (oldCore - TemperatureState.NEUTRAL_C) * coreFlux > 0.0) ? 0.80 : 1.0;
+        double coreStep = (coreFlux / C_CORE_EFF) * DT * speedScale * driftScale;
         double nextCore = Mth.clamp(oldCore + Mth.clamp(coreStep, -0.35, 0.35), 26.5, 44.0);
         if (!Double.isFinite(nextCore)) nextCore = TemperatureState.NEUTRAL_C;
         data.coreTemp = nextCore;
@@ -1209,6 +1211,12 @@ public final class TemperaturePhysics {
             data.coldEscalationTicks = Math.max(0, data.coldEscalationTicks - 3);
             data.heatEscalationTicks = Math.max(0, data.heatEscalationTicks - 3);
         }
+        // Exposure timers: penalties build up instead of switching on the instant a line is crossed
+        double sweatLine = data.acclimation > 0.35 ? 38.75 : 39.15;
+        if (data.graceTicks == 0 && data.coreTemp < 35.0) data.coldStressTicks = Math.min(rampTicks, data.coldStressTicks + 1);
+        else data.coldStressTicks = Math.max(0, data.coldStressTicks - 3);
+        if (data.graceTicks == 0 && data.coreTemp >= sweatLine) data.heatStressTicks = Math.min(rampTicks, data.heatStressTicks + 1);
+        else data.heatStressTicks = Math.max(0, data.heatStressTicks - 3);
         if (data.coreTemp < 31.2) data.escalationStage = 3;
         else if (data.coreTemp < 34.0 && data.coldEscalationTicks >= rampTicks) data.escalationStage = 2;
         else if (data.coreTemp < 35.0) data.escalationStage = 1;
@@ -1241,6 +1249,9 @@ public final class TemperaturePhysics {
         boolean shiverSuppressed = data.adrenalineTicks > 0 || alcoholActive || warmingHandsNow
                 || ((sbWarm > 140.0) && data.coreTemp < 36.2);
         data.suppressColdDrain = shiverSuppressed;
+        // Alcohol numbs shivering but does not give your hands or legs their strength back
+        data.suppressColdDebuffs = data.adrenalineTicks > 0 || warmingHandsNow
+                || ((sbWarm > 140.0) && data.coreTemp < 36.2);
 
         boolean shivNow = px.shiverActiveHyst && !shiverSuppressed;
         boolean sweatNow = px.sweatActiveHyst;
@@ -1293,7 +1304,10 @@ public final class TemperaturePhysics {
         if (data.hasDivingHelmet) cf |= CF_DIVING_HELMET;
         if (inRealWater && data.hasDivingArmor) cf |= CF_DIVING_INSUL;
         if (Math.abs(sbSoul) > 25.0 || soulHeldOrWorn || (inRealWater && rx.soulBubbleProx > 0.25)) cf |= CF_SOUL_COOL;
-        if ((data.escalationStage == 2 || data.escalationStage == 3) && !shiverSuppressed) cf |= CF_STIFF_FINGERS;
+        if ((data.escalationStage == 2 || data.escalationStage == 3) && !data.suppressColdDebuffs) cf |= CF_STIFF_FINGERS;
+        boolean lowHealCold = data.coreTemp < 32.8 && data.coldStressTicks >= rampTicks;
+        boolean lowHealHot = data.coreTemp >= 40.8 && data.heatStressTicks >= rampTicks;
+        if (TemperatureConfig.COMMON.enablePunishments.get() && (lowHealCold || lowHealHot)) cf |= CF_LOW_HEAL;
         if (data.hearthWarmthActive) cf |= CF_HEARTH_WARMTH;
         if (data.mealTicks > 0 && data.hotMealFresh) cf |= CF_HOT_MEAL_FRESH;
         if (px.shiverActiveHyst) cf |= CF_SHIVERING;

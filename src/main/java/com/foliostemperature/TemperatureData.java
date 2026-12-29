@@ -51,6 +51,7 @@ public final class TemperatureData {
     public static final int CF_AFTERDROP       = 1 << 16;
     public static final int CF_SPA             = 1 << 17;
     public static final int CF_ALCOHOL_TIPS    = 1 << 18;
+    public static final int CF_LOW_HEAL        = 1 << 19;
 
     // Compact live cause IDs for ChatScreen hover breakdown (2 bytes total)
     public static final byte CAUSE_NONE          = 0;
@@ -368,6 +369,9 @@ public final class TemperatureData {
         public boolean prevSweating;
         public boolean prevAnhidrotic;
         public boolean suppressColdDrain;
+        public boolean suppressColdDebuffs; // like above, but alcohol does not count
+        public int coldStressTicks;
+        public int heatStressTicks;
 
         // Spatial / Ocean / Cave Caches
         public BlockPos lastScanPos;
@@ -844,6 +848,8 @@ public final class TemperatureData {
             shockSign = 0;
             coldEscalationTicks = 0;
             heatEscalationTicks = 0;
+            coldStressTicks = 0;
+            heatStressTicks = 0;
             escalationStage = 0;
             adrenalineTicks = 0;
             managedFrostTicks = 0;

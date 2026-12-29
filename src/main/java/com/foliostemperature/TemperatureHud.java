@@ -64,18 +64,18 @@ public final class TemperatureHud {
     // Locked core geometry
     private static final int FACE_SIZE = 16;
     private static final int AVATAR_BOX = 18;
-    private static final int GAP_AVATAR_BARS = 3;
-    private static final int LINE_OUTER_W = 4;
+    private static final int GAP_AVATAR_BARS = 3; // same 3px on both sides of the bars
+    private static final int LINE_OUTER_W = 5; // 1px frame + 3px fill + 1px frame
     private static final int LINE_GAP = 1;
     private static final int BARS_H = 18;
     private static final int BAR_INNER_H = 16;
-    private static final int GAP_BARS_TEXT = 5;
+    private static final int GAP_BARS_TEXT = 3;
 
     private static final float DESC_SCALE = 0.72f;
     private static final float CHIP_SCALE = 0.66f;
     private static final float WHISPER_SCALE = 0.68f;
 
-    private static final int ICON_SIZE = 12;
+    private static final int ICON_SIZE = 16; // blitted 1:1, one texel per GUI pixel
     private static final double SIGNIFICANT_RATE = 0.012;
     private static final double URGENT_RATE = 0.08;
 
@@ -626,6 +626,8 @@ public final class TemperatureHud {
 
     // ==================== 1. EXPRESSIVE 18x18 AVATAR ====================
 
+    private static int avatarRimCol; // bars reuse the avatar frame colour
+
     private static void renderAvatar(GuiGraphics gfx, Minecraft mc, int ax, int ay,
                                      TemperatureState state, int stateRgb, double dangerPulse,
                                      boolean blinkOn, double alpha, boolean burningNow, int cf) {
@@ -674,6 +676,7 @@ public final class TemperatureHud {
         }
 
         int rimCol = argb(blinkOn ? 255 : (state.isComfortable() && ClientCache.shockTicks == 0 ? 165 : 215), alpha, rimRgb);
+        avatarRimCol = rimCol;
         gfx.fill(x + 1, y, x + AVATAR_BOX - 1, y + 1, rimCol);
         gfx.fill(x + 1, y + AVATAR_BOX - 1, x + AVATAR_BOX - 1, y + AVATAR_BOX, rimCol);
         gfx.fill(x, y + 1, x + 1, y + AVATAR_BOX - 1, rimCol);
@@ -866,13 +869,15 @@ public final class TemperatureHud {
         boolean coldDanger = state.isDangerPulse() && displayTemp < TemperatureState.NEUTRAL_C;
         boolean hotDanger = state.isDangerPulse() && displayTemp > TemperatureState.NEUTRAL_C;
 
-        int coldBorder = argb((coldDanger && blinkOn) ? 255 : (coldDanger ? 215 : 155), alpha,
-                coldDanger ? (blinkOn ? 0xFFFFFF : TemperatureState.lerpRgb(0x1B2B3C, 0x8EDBFF, 0.55 * dangerPulse)) : 0x1A2633);
-        int hotBorder = argb((hotDanger && blinkOn) ? 255 : (hotDanger ? 215 : 155), alpha,
-                hotDanger ? (blinkOn ? 0xFFFFFF : TemperatureState.lerpRgb(0x36201B, 0xFF5A42, 0.55 * dangerPulse)) : 0x2E1E1B);
-
-        drawThinSlot(gfx, coldX, by, LINE_OUTER_W, BARS_H, coldBorder, argb(170, alpha, 0x101A26));
-        drawThinSlot(gfx, hotX, by, LINE_OUTER_W, BARS_H, hotBorder, argb(170, alpha, 0x1E1311));
+        drawThinSlot(gfx, coldX, by, LINE_OUTER_W, BARS_H, avatarRimCol, argb(70, alpha, 0x101418));
+        drawThinSlot(gfx, hotX, by, LINE_OUTER_W, BARS_H, avatarRimCol, argb(70, alpha, 0x101418));
+        // Unlit segments stay see-through so the world shows behind them
+        for (int r = 0; r < BAR_INNER_H; r++) {
+            int py = by + BARS_H - 2 - r;
+            double f = r / (double) (BAR_INNER_H - 1);
+            drawBarRow(gfx, coldX + 1, py, r, sampleColdGradient(f), alpha * 0.22);
+            drawBarRow(gfx, hotX + 1, py, r, sampleHotGradient(f), alpha * 0.22);
+        }
 
         // Faint rapid-shift ghost lag trail
         if (Math.abs(rate) >= 0.08 || Math.abs(lagTemp - displayTemp) >= 0.30) {
@@ -880,13 +885,13 @@ public final class TemperatureHud {
                 double lf = Mth.clamp((TemperatureState.NEUTRAL_C - lagTemp)
                         / (TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C), 0.0, 1.0);
                 int lagLit = Math.max(1, (int) Math.round(lf * BAR_INNER_H));
-                gfx.fill(coldX + 1, by + BARS_H - 1 - lagLit, coldX + 3, by + BARS_H - 1, argb(85, alpha, 0xB8F0FF));
+                gfx.fill(coldX + 1, by + BARS_H - 1 - lagLit, coldX + 4, by + BARS_H - 1, argb(85, alpha, 0xB8F0FF));
             }
             if (lagTemp > 37.15) {
                 double lf = Mth.clamp((lagTemp - TemperatureState.NEUTRAL_C)
                         / (TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C), 0.0, 1.0);
                 int lagLit = Math.max(1, (int) Math.round(lf * BAR_INNER_H));
-                gfx.fill(hotX + 1, by + BARS_H - 1 - lagLit, hotX + 3, by + BARS_H - 1, argb(85, alpha, 0xFFD0A0));
+                gfx.fill(hotX + 1, by + BARS_H - 1 - lagLit, hotX + 4, by + BARS_H - 1, argb(85, alpha, 0xFFD0A0));
             }
         }
 
