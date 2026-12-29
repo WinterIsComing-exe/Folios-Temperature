@@ -969,9 +969,9 @@ public final class TemperatureHud {
         return TemperatureState.lerpRgb(0xFF7A1F, 0xEB2828, (f - 0.72) / 0.28);
     }
 
-    /** Border thickness in physical pixels (~0.7 GUI px): slightly thinner than the 1 GUI px avatar frame. */
+    /** Border thickness in physical pixels (~0.8 GUI px): slightly thinner than the 1 GUI px avatar frame. */
     private static int barBorderPx(int guiScale) {
-        return Math.max(1, (int) Math.round(guiScale * 0.7));
+        return Math.max(1, (int) Math.round(guiScale * 0.8));
     }
 
     private static void drawThinSlot(GuiGraphics gfx, int x, int y, int w, int h, int borderCol, int bgCol) {
