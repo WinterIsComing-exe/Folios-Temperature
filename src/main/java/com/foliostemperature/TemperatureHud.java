@@ -869,8 +869,9 @@ public final class TemperatureHud {
         boolean coldDanger = state.isDangerPulse() && displayTemp < TemperatureState.NEUTRAL_C;
         boolean hotDanger = state.isDangerPulse() && displayTemp > TemperatureState.NEUTRAL_C;
 
-        drawThinSlot(gfx, coldX, by, LINE_OUTER_W, BARS_H, avatarRimCol, argb(70, alpha, 0x101418));
-        drawThinSlot(gfx, hotX, by, LINE_OUTER_W, BARS_H, avatarRimCol, argb(70, alpha, 0x101418));
+        int barRimCol = argb((avatarRimCol >>> 24) & 0xFF, 0.80, avatarRimCol);
+        drawThinSlot(gfx, coldX, by, LINE_OUTER_W, BARS_H, barRimCol, argb(70, alpha, 0x101418));
+        drawThinSlot(gfx, hotX, by, LINE_OUTER_W, BARS_H, barRimCol, argb(70, alpha, 0x101418));
         // Unlit segments stay see-through so the world shows behind them
         for (int r = 0; r < BAR_INNER_H; r++) {
             int py = by + BARS_H - 2 - r;
@@ -942,19 +943,10 @@ public final class TemperatureHud {
         gfx.fill(x + 2, y, x + 3, y + 1, argb(255, alpha, TemperatureState.lerpRgb(rgb, 0x200830, 0.30)));
     }
 
-    /** Notch aligned flush with the thinner bar frame, so it never bridges the gap between the bars. */
+    /** Notch inside one frame, so it never bridges the gap between the bars. */
     private static void drawTargetMarker(GuiGraphics gfx, int x, int y, int rgb, double alpha) {
-        int guiScale = Math.max(1, (int) Math.round(Minecraft.getInstance().getWindow().getGuiScale()));
-        int t = barBorderPx(guiScale);
-        int x1 = guiScale - t;
-        int x2 = (LINE_OUTER_W - 1) * guiScale + t;
-        float inv = 1.0f / guiScale;
-        gfx.pose().pushPose();
-        gfx.pose().translate(x, y, 0.0f);
-        gfx.pose().scale(inv, inv, 1.0f);
-        gfx.fill(x1, -guiScale, x2, guiScale * 2, argb(255, alpha, 0x000000));
-        gfx.fill(x1, 0, x2, guiScale, argb(255, alpha, rgb));
-        gfx.pose().popPose();
+        gfx.fill(x, y - 1, x + LINE_OUTER_W, y + 2, argb(255, alpha, 0x000000));
+        gfx.fill(x, y, x + LINE_OUTER_W, y + 1, argb(255, alpha, rgb));
     }
 
     private static int sampleColdGradient(double f) {
@@ -969,29 +961,12 @@ public final class TemperatureHud {
         return TemperatureState.lerpRgb(0xFF7A1F, 0xEB2828, (f - 0.72) / 0.28);
     }
 
-    /** Border thickness in physical pixels (~0.8 GUI px): slightly thinner than the 1 GUI px avatar frame. */
-    private static int barBorderPx(int guiScale) {
-        return Math.max(1, (int) Math.round(guiScale * 0.8));
-    }
-
     private static void drawThinSlot(GuiGraphics gfx, int x, int y, int w, int h, int borderCol, int bgCol) {
-        // Keep the 3x16 interior untouched and hug it with a thinner sub-GUI-pixel outline.
         gfx.fill(x + 1, y + 1, x + w - 1, y + h - 1, bgCol);
-        int guiScale = Math.max(1, (int) Math.round(Minecraft.getInstance().getWindow().getGuiScale()));
-        int t = barBorderPx(guiScale);
-        int ix1 = guiScale;
-        int iy1 = guiScale;
-        int ix2 = (w - 1) * guiScale;
-        int iy2 = (h - 1) * guiScale;
-        float inv = 1.0f / guiScale;
-        gfx.pose().pushPose();
-        gfx.pose().translate(x, y, 0.0f);
-        gfx.pose().scale(inv, inv, 1.0f);
-        gfx.fill(ix1, iy1 - t, ix2, iy1, borderCol);
-        gfx.fill(ix1, iy2, ix2, iy2 + t, borderCol);
-        gfx.fill(ix1 - t, iy1, ix1, iy2, borderCol);
-        gfx.fill(ix2, iy1, ix2 + t, iy2, borderCol);
-        gfx.pose().popPose();
+        gfx.fill(x + 1, y, x + w - 1, y + 1, borderCol);
+        gfx.fill(x + 1, y + h - 1, x + w - 1, y + h, borderCol);
+        gfx.fill(x, y + 1, x + 1, y + h - 1, borderCol);
+        gfx.fill(x + w - 1, y + 1, x + w, y + h - 1, borderCol);
     }
 
     // ==================== 3. LOCKED READOUT ====================
