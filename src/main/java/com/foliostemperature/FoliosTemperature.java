@@ -1,6 +1,9 @@
 package com.foliostemperature;
 
+import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.util.Mth;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.bus.api.IEventBus;
@@ -11,6 +14,8 @@ import net.neoforged.fml.event.config.ModConfigEvent;
 import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.common.ModConfigSpec;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.registries.DeferredHolder;
+import net.neoforged.neoforge.registries.DeferredRegister;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,9 +33,22 @@ public class FoliosTemperature {
     public static final ResourceLocation ATTACK_SPEED_ID =
             ResourceLocation.fromNamespaceAndPath(MODID, "attack_speed_mod");
 
+    // Indicator effects for the serious conditions (vanilla HUD and inventory icons).
+    public static final DeferredRegister<MobEffect> MOB_EFFECTS =
+            DeferredRegister.create(Registries.MOB_EFFECT, MODID);
+    public static final DeferredHolder<MobEffect, MobEffect> HYPOTHERMIA_EFFECT =
+            MOB_EFFECTS.register("hypothermia", () -> new MobEffect(MobEffectCategory.HARMFUL, 0x7FB8E8) {});
+    public static final DeferredHolder<MobEffect, MobEffect> STIFF_FINGERS_EFFECT =
+            MOB_EFFECTS.register("stiff_fingers", () -> new MobEffect(MobEffectCategory.HARMFUL, 0xA8D0F0) {});
+    public static final DeferredHolder<MobEffect, MobEffect> HEATSTROKE_EFFECT =
+            MOB_EFFECTS.register("heatstroke", () -> new MobEffect(MobEffectCategory.HARMFUL, 0xE8821E) {});
+    public static final DeferredHolder<MobEffect, MobEffect> THERMAL_SHOCK_EFFECT =
+            MOB_EFFECTS.register("thermal_shock", () -> new MobEffect(MobEffectCategory.HARMFUL, 0xF0B040) {});
+
     public FoliosTemperature(IEventBus modEventBus, ModContainer modContainer) {
         TemperatureCompat.init();
         TemperatureData.ATTACHMENT_TYPES.register(modEventBus);
+        MOB_EFFECTS.register(modEventBus);
         modContainer.registerConfig(ModConfig.Type.COMMON, TemperatureConfig.COMMON_SPEC);
         modContainer.registerConfig(ModConfig.Type.CLIENT, TemperatureConfig.CLIENT_SPEC);
         modEventBus.addListener(TemperatureData::registerPayloads);

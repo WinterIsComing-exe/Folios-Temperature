@@ -186,6 +186,10 @@
   "foliostemperature.chip_tip.hot_meal.hint": "Steaming cooked meal cold cushion.",
   "foliostemperature.chip_tip.meal.hint": "Mild cold comfort from a hearty meal.",
 
+  "effect.foliostemperature.hypothermia": "Hypothermia",
+  "effect.foliostemperature.stiff_fingers": "Stiff Fingers",
+  "effect.foliostemperature.heatstroke": "Heatstroke",
+  "effect.foliostemperature.thermal_shock": "Thermal Shock",
   "foliostemperature.effect.collapse": "Critical strain",
   "foliostemperature.effect.cold_slow": "Cold slows movement",
   "foliostemperature.effect.heat_weak": "Heat saps strength",

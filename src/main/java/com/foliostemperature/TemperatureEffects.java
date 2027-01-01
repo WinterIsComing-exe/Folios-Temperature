@@ -30,6 +30,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.damagesource.DamageTypes;
+import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
@@ -119,32 +120,32 @@ public final class TemperatureEffects {
     public static boolean tryEasterEgg(ServerPlayer player, PlayerTempData data,
                                        String eggKey, int rgb, double chance, int cooldownTicks) {
         if (!TemperatureConfig.COMMON.enableFlavorAlerts.get()) return false;
-        if (data.loginTicks < 100 || player.isSleeping()) return false;
+        if (data.loginTicks < 200 || player.isSleeping()) return false;
         if (data.easterEggCd > 0 || data.globalWhisperCd > 0 || inCombat(player)) return false;
         if (data.flavorCooldowns.containsKey(eggKey) || data.recentFlavors.contains(eggKey)) return false;
         if (player.getRandom().nextDouble() >= chance) return false;
 
         data.flavorCooldowns.put(eggKey, cooldownTicks);
         data.recordRecentFlavor(eggKey);
-        data.easterEggCd = 1600;
-        data.globalWhisperCd = Math.max(data.globalWhisperCd, 700); // calm 35s spacing
+        data.easterEggCd = 7200; // 6 min
+        data.globalWhisperCd = Math.max(data.globalWhisperCd, 3600); // 3 min
         TemperatureData.sendWhisper(player, "foliostemperature.flavor." + eggKey, rgb, false, true);
         return true;
     }
 
-    /** Ambient whisper decoupled from enableFunGimmicks with calm 35s global cooldown. */
+    /** Ambient whisper decoupled from enableFunGimmicks with a 3 minute global cooldown. */
     public static void whisper(ServerPlayer player, PlayerTempData data,
                                String flavorName, int rgb, int cooldownTicks,
                                boolean priority, boolean easterEgg) {
         if (!TemperatureConfig.COMMON.enableFlavorAlerts.get()) return;
         if (!priority) {
-            if (data.loginTicks < 100 || player.isSleeping()) return;
+            if (data.loginTicks < 200 || player.isSleeping()) return;
             if (data.globalWhisperCd > 0 || inCombat(player)) return;
             if (data.flavorCooldowns.containsKey(flavorName) || data.recentFlavors.contains(flavorName)) return;
         }
         data.flavorCooldowns.put(flavorName, cooldownTicks);
         data.recordRecentFlavor(flavorName);
-        if (!priority) data.globalWhisperCd = 700;
+        if (!priority) data.globalWhisperCd = 3600;
         TemperatureData.sendWhisper(player, "foliostemperature.flavor." + flavorName, rgb, priority, easterEgg);
     }
 
@@ -188,6 +189,19 @@ public final class TemperatureEffects {
         }
         setTransientModifier(player, Attributes.BLOCK_BREAK_SPEED, FoliosTemperature.BREAK_SPEED_ID, breakMod);
         setTransientModifier(player, Attributes.ATTACK_SPEED, FoliosTemperature.ATTACK_SPEED_ID, attackMod);
+
+        // Serious conditions also appear as real status effects.
+        if (TemperatureConfig.COMMON.enablePunishments.get() && player.tickCount % 20 == 0) {
+            if (state.ordinal() <= TemperatureState.HYPOTHERMIA.ordinal()) {
+                showCondition(player, FoliosTemperature.HYPOTHERMIA_EFFECT);
+            }
+            if (breakMod < 0.0) showCondition(player, FoliosTemperature.STIFF_FINGERS_EFFECT);
+            if ((state == TemperatureState.HEATSTROKE || state == TemperatureState.CRITICAL_HYPERTHERMIA)
+                    && !player.hasEffect(MobEffects.FIRE_RESISTANCE)) {
+                showCondition(player, FoliosTemperature.HEATSTROKE_EFFECT);
+            }
+            if (data.shockTicks > 0) showCondition(player, FoliosTemperature.THERMAL_SHOCK_EFFECT);
+        }
 
         // Hearth Warmth: strictly enclosed + lit heat + recovering 34.0-36.6C + zero heat stress/debuffs!
         if (data.hearthWarmthActive && !inCombat(player) && player.tickCount % 160 == 0) {
@@ -278,6 +292,10 @@ public final class TemperatureEffects {
         } else {
             data.damageTimer = 0;
         }
+    }
+
+    private static void showCondition(ServerPlayer player, Holder<MobEffect> effect) {
+        player.addEffect(new MobEffectInstance(effect, 45, 0, true, false, true));
     }
 
     // ==================== FOOD, DRINK & SMELTED-ITEM TRACKING ====================

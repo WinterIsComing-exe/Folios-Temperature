@@ -1244,14 +1244,15 @@ public final class TemperatureHud {
 
         int minAllowedX = hotbarRight ? Math.max(2, startX) : 2;
         int maxAllowedX = sw - 4;
-        int x = Math.max(minAllowedX, startX);
+        // Sprites carry 2px of transparent side padding: offset it so the art lines up with the avatar edge.
+        int x = Math.max(minAllowedX, startX - 2);
         if (!hotbarRight && rightAnchored) {
             int estW = 0;
             for (int i = 0; i < Math.min(chips.size(), 7); i++) {
                 estW += (i < maxText ? (ICON_SIZE + 2 + Math.round(font.width(chips.get(i).text()) * CHIP_SCALE)) : ICON_SIZE) + 2;
             }
             if (startX + estW > maxAllowedX && style != HudChipStyle.FULL_TEXT) {
-                x = Math.max(2, maxAllowedX - estW);
+                x = Math.max(0, maxAllowedX - estW);
             }
         }
 
@@ -1275,14 +1276,14 @@ public final class TemperatureHud {
 
             // Thin 1px duration bar drawn 1px BELOW sprite (never clips bottom pixel outline!)
             if (chip.progress() >= 0.0) {
-                int barW = Math.max(1, (int) Math.round(Mth.clamp(chip.progress(), 0.0, 1.0) * ICON_SIZE));
-                gfx.fill(x, drawY + ICON_SIZE + 1, x + ICON_SIZE, drawY + ICON_SIZE + 2, argb(145, alpha, 0x0A0E14));
-                gfx.fill(x, drawY + ICON_SIZE + 1, x + barW, drawY + ICON_SIZE + 2, argb(235, alpha, chip.barRgb()));
+                int barW = Math.max(1, (int) Math.round(Mth.clamp(chip.progress(), 0.0, 1.0) * (ICON_SIZE - 4)));
+                gfx.fill(x + 2, drawY + ICON_SIZE + 1, x + ICON_SIZE - 2, drawY + ICON_SIZE + 2, argb(145, alpha, 0x0A0E14));
+                gfx.fill(x + 2, drawY + ICON_SIZE + 1, x + 2 + barW, drawY + ICON_SIZE + 2, argb(235, alpha, chip.barRgb()));
             }
 
             if (withText) {
                 gfx.pose().pushPose();
-                gfx.pose().translate(x + ICON_SIZE + 2.0f, drawY + 3.5f, 0.0f);
+                gfx.pose().translate(x + ICON_SIZE + 2.0f, drawY + 7.0f - 4.0f * CHIP_SCALE, 0.0f);
                 gfx.pose().scale(CHIP_SCALE, CHIP_SCALE, 1.0f);
                 drawSoftText(gfx, font, chip.text(), 0, 0, chip.accentRgb(), alpha);
                 gfx.pose().popPose();
@@ -1301,7 +1302,7 @@ public final class TemperatureHud {
         int overflow = chips.size() - drawn;
         if (overflow > 0) {
             gfx.pose().pushPose();
-            gfx.pose().translate(Math.min(x, maxAllowedX - 12), y + 3.5f, 0.0f);
+            gfx.pose().translate(Math.min(x, maxAllowedX - 12), y + 7.0f - 4.0f * CHIP_SCALE, 0.0f);
             gfx.pose().scale(CHIP_SCALE, CHIP_SCALE, 1.0f);
             drawSoftText(gfx, font, "+" + overflow, 0, 0, 0xB8C8D8, alpha);
             gfx.pose().popPose();
