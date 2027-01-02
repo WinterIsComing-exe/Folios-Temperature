@@ -76,6 +76,9 @@ public final class TemperaturePhysics {
     private static long lastPruneNanos;
 
     public static final class PhysicsExtra {
+        public net.minecraft.core.BlockPos hollowPos;
+        public double hollowDepth;
+        public int hollowAt;
         public double solvedCore = Double.NaN;
         public int solvedAt;
         public boolean recentAmbientSeeded;
@@ -165,7 +168,7 @@ public final class TemperaturePhysics {
             double globalHoriz = beamWm2 * sinElev;
             double diffuseSky = 0.16 * globalHoriz;
             double directBody = beamWm2 * projCylinder * (1.0 - shadeFactor);
-            double albedoBounce = 0.42 * globalHoriz * groundAlbedo * (1.0 - shadeFactor * 0.65);
+            double albedoBounce = (groundAlbedo > 0.6 ? 0.12 : 0.42) * globalHoriz * groundAlbedo * (1.0 - shadeFactor * 0.65);
             return (directBody + diffuseSky * (1.0 - shadeFactor * 0.5) + albedoBounce) * clothingAbsorb;
         }
     }
@@ -605,7 +608,14 @@ public final class TemperaturePhysics {
                 data.cachedUndergroundZone = y >= 0 ? 2 : 3;
             }
             if (data.shelterKind == ShelterKind.OPEN && px.cloudWetBlend < 0.3 && sunGlareWave < -0.25 && hasNaturalCycle) {
-                double hollowDepth = TemperatureRoomScanner.estimateFrostHollow(level, pos);
+                // Terrain barely changes, so probe every 5 seconds or after moving a few blocks
+                if (px.hollowPos == null || player.tickCount - px.hollowAt >= 100 || player.tickCount < px.hollowAt
+                        || px.hollowPos.distSqr(pos) > 9.0) {
+                    px.hollowDepth = TemperatureRoomScanner.estimateFrostHollow(level, pos);
+                    px.hollowPos = pos.immutable();
+                    px.hollowAt = player.tickCount;
+                }
+                double hollowDepth = px.hollowDepth;
                 if (hollowDepth > 0.0) frostHollow = -3.8 * hollowDepth * Math.abs(sunGlareWave);
             }
         }
@@ -955,7 +965,8 @@ public final class TemperaturePhysics {
         double solarOnBodyWm2 = (!inRealWater && hasNaturalCycle)
                 ? SolarAstronomy.solarLoadOnBodyWm2(solarBeamWm2, sinElev, rx.groundAlbedo, shadeFactor, solarAbsorb)
                 : 0.0;
-
+        // Weak comfort from the sun in freezing air; no change at 20 C and above
+        solarOnBodyWm2 *= Mth.clamp(0.45 + 0.55 * shelteredAmbient / 20.0, 0.45, 1.0);
         if (TemperatureConfig.COMMON.enableArmorInsulation.get() && !inRealWater) {
             if (data.hasCardboardArmor && data.externalWetness > 0.35 && shelteredAmbient < 18.0) {
                 clo = Math.max(0.35, clo - 0.30); data.armorStatus = 7;
@@ -1137,8 +1148,13 @@ public final class TemperaturePhysics {
 
         double eaKpa = Psychrometrics.ambientVaporKpa(fluidTempC, data.dbgHumidityPct);
         boolean fireResCap = player.hasEffect(MobEffects.FIRE_RESISTANCE);
+        // Heat above the comfort threshold, scaled by the balance preset and heatCurveStrength
+        double feltTempC = fluidTempC;
+        if (!inRealWater && fluidTempC > 24.4) {
+            feltTempC = 24.4 + (fluidTempC - 24.4) * preset.heatCurveScale * TemperatureConfig.COMMON.heatCurveStrength.get();
+        }
         HumanBioheat2Node.BioInput bioIn = new HumanBioheat2Node.BioInput(
-                inRealWater, fluidTempC, eaKpa, windMs, relDensity,
+                inRealWater, feltTempC, eaKpa, windMs, relDensity,
                 metWm2, clo, vaporPerm, solarOnBodyWm2, netRadWm2, floorFluxWm2, waterHw,
                 alcoholActive, fireResCap, hazardFluxWm2, foodFluxWm2, bathPullWm2);
 

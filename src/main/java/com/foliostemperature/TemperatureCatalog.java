@@ -405,9 +405,23 @@ public final class TemperatureCatalog {
             return ItemTempTag.COOL_PACK;
         }
 
+        // The name-based checks are slow, so remember the answer for ordinary stacks
+        boolean cacheable = !(item instanceof PotionItem) && !stack.has(DataComponents.POTION_CONTENTS)
+                && java.util.Objects.equals(stack.get(DataComponents.FOOD), item.components().get(DataComponents.FOOD));
+        if (!cacheable) return classifyByName(stack, item);
+        ItemTempTag cached = TAG_CACHE.get(item);
+        if (cached == null) {
+            cached = classifyByName(stack, item);
+            TAG_CACHE.put(item, cached);
+        }
+        return cached;
+    }
+
+    private static final java.util.Map<Item, ItemTempTag> TAG_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static ItemTempTag classifyByName(ItemStack stack, Item item) {
         String id = BuiltInRegistries.ITEM.getKey(item).toString().toLowerCase(Locale.ROOT);
         List<String> t = tokenize(id);
-
         if (TemperatureCompat.isCreateLoaded() && id.startsWith("create:")) {
             if (isCreateDivingId(id)) return ItemTempTag.DIVING_GEAR;
             if (id.contains("cardboard_")) return ItemTempTag.INSULATED;
