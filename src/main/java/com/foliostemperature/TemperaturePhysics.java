@@ -76,6 +76,8 @@ public final class TemperaturePhysics {
     private static long lastPruneNanos;
 
     public static final class PhysicsExtra {
+        public double solvedCore = Double.NaN;
+        public int solvedAt;
         public boolean recentAmbientSeeded;
         public boolean shiverActiveHyst;
         public boolean sweatActiveHyst;
@@ -209,7 +211,7 @@ public final class TemperaturePhysics {
                     ? (beamWm2 * sinElev * Math.max(clearGlassRoof, data.cachedGlassWallRatio * 0.65) * 1.15)
                     : 0.0;
 
-            double qSourcesW = (rx.burnerWattsReal * roomHeatMult) + roofSolarW + greenhouseW;
+            double qSourcesW = (Math.max(rx.burnerWattsReal, rx.roomSourceWatts) * roomHeatMult) + roofSolarW + greenhouseW;
             // Clamp convective target sensibly so 1 campfire warms gently while multi-furnace rooms get hot
             double targetOffset = Mth.clamp(qSourcesW / totalLossWK, -12.0, 22.0);
             double tauRoom = Math.max(12.0, (data.cachedRoomVolume * 14.0) / totalLossWK);
@@ -318,8 +320,10 @@ public final class TemperaturePhysics {
                 double sk = Mth.clamp(mid - 3.6, 4.0, 44.5);
                 // Relax skin 4 iterations at candidate core
                 for (int s = 0; s < 4; s++) {
-                    FluxStep fs = evaluate(mid, sk, in);
-                    sk = Mth.clamp(sk + fs.dSkinWm2() * 0.035, 4.0, 44.5);
+                    // Newton step on the skin balance: stays stable in water and strong wind
+                    double f = evaluate(mid, sk, in).dSkinWm2();
+                    double slope = Math.min(-1.0, (evaluate(mid, sk + 0.25, in).dSkinWm2() - f) * 4.0);
+                    sk = Mth.clamp(sk - Mth.clamp(f / slope, -6.0, 6.0), 4.0, 44.5);
                 }
                 FluxStep net = evaluate(mid, sk, in);
                 if (net.dCoreWm2() > 0.0) lo = mid;
@@ -744,7 +748,7 @@ public final class TemperaturePhysics {
                 TemperatureEffects.whisper(player, data,
                         isStorm ? "soaked_storm" : (outdoorAmbient < 14.0 ? "chilled_rain" : "warm_rain_walk"), 0x84C2EE, 2800, false, false);
             } else {
-                if (data.cachedWaterloggedFeet) data.externalWetness = Math.min(0.35, Math.max(data.externalWetness, data.externalWetness + 0.06 * DT));
+                if (data.cachedWaterloggedFeet && data.externalWetness < 0.35) data.externalWetness = Math.min(0.35, data.externalWetness + 0.06 * DT);
                 if (inSnow) {
                     data.externalWetness = Math.min(0.45, data.externalWetness + 0.02 * DT);
                     TemperatureEffects.whisper(player, data, isStorm ? "blizzard_walk" : "falling_snow", 0xBCE0FF, 3000, false, false);
@@ -927,6 +931,16 @@ public final class TemperaturePhysics {
             data.dbgAnimalWarmth = animalW;
         } else data.dbgAnimalWarmth = 0.0;
 
+        // Open-lava radiant floor, applied before armor, enchantments and wetness so they still protect
+        if (!inRealWater && !player.isInLava() && !ridingStrider && data.cachedLavaProx > 0.25
+                && !rx.lavaBehindSolidWall && !rx.lavaBehindGlass) {
+            double openLavaW = Mth.clamp((data.cachedLavaProx - 0.25) / 0.60, 0.0, 1.0) * 440.0;
+            netRadWm2 = Math.max(netRadWm2, openLavaW);
+        }
+
+        // A wet sponge nearby cools a hot room
+        if (gimmicks && !inWater && data.cachedWetSponge && shelteredAmbient > 23.0) netRadWm2 -= 14.0;
+
         // Clothing clo, vapor permeability i_m, solar load & armor status
         data.armorStatus = 0; px.sunHeatingActive = false;
         double wetCloDrop = 1.0 - data.externalWetness * (data.hasCardboardArmor ? 0.85 : 0.58);
@@ -1076,13 +1090,6 @@ public final class TemperaturePhysics {
             data.corpseRunGrace = false; data.graceTicks = 0;
         }
 
-        // Open-lava unoccluded radiant floor check
-        if (!inRealWater && !player.isInLava() && !ridingStrider && data.cachedLavaProx > 0.35
-                && !rx.lavaBehindSolidWall && !rx.lavaBehindGlass) {
-            double openLavaW = Mth.lerp(Mth.clamp((data.cachedLavaProx - 0.35) / 0.50, 0.0, 1.0), 180.0, 440.0);
-            netRadWm2 = Math.max(netRadWm2, openLavaW);
-        }
-
         // Food, bath & acclimation internal/surface energy fluxes (W/m^2)
         double foodFluxWm2 = 0.0;
         if (data.mealTicks > 0 && data.coreTemp < 37.5) {
@@ -1136,10 +1143,12 @@ public final class TemperaturePhysics {
                 alcoholActive, fireResCap, hazardFluxWm2, foodFluxWm2, bathPullWm2);
 
         // Solve steady-state equilibrium core temp + live 2-Node step!
-        double eqCore = HumanBioheat2Node.solveEquilibriumCore(bioIn);
-        if (hasNaturalCycle && !undergroundCave) {
-            eqCore += -0.08 + Math.sin(((dayTick - 4500L) / 24000.0) * Math.PI * 2.0) * 0.25;
+        // The target only drives the cursor, so solving it twice a second is enough
+        if (Double.isNaN(px.solvedCore) || player.tickCount - px.solvedAt >= 10 || player.tickCount < px.solvedAt) {
+            px.solvedCore = HumanBioheat2Node.solveEquilibriumCore(bioIn);
+            px.solvedAt = player.tickCount;
         }
+        double eqCore = px.solvedCore;
         if (inRealWater && player.hasEffect(MobEffects.CONDUIT_POWER)) {
             eqCore = Mth.clamp(eqCore, 35.8, 37.6);
             TemperatureEffects.whisper(player, data, "conduit_steady", 0x76E4E8, 4000, false, false);
@@ -1655,6 +1664,7 @@ public final class TemperaturePhysics {
         if (data.shelterKind == ShelterKind.CAVE) {
             if (data.cachedAmethystGeode) return "amethyst_geode";
             if (bc.deepDark()) return "deep_dark";
+            if (data.rawLavaSum > 2.0 || data.roomTempOffset > 4.0) return "lava_cave";
             if (bc.lushCave()) return "lush_cave";
             if (bc.dripstone()) return "dripstone_cave";
             if (bc.saltCave()) return "salt_cave";

@@ -258,6 +258,16 @@ public final class TemperatureData {
         ).apply(i, SaveBio::new));
     }
 
+    /** Penalty build-up timers, so relogging does not reset them. */
+    public record SaveRamp(int coldStressTicks, int heatStressTicks, int coldEscalationTicks, int heatEscalationTicks) {
+        public static final Codec<SaveRamp> CODEC = RecordCodecBuilder.create(i -> i.group(
+                Codec.INT.optionalFieldOf("coldStressTicks", 0).forGetter(SaveRamp::coldStressTicks),
+                Codec.INT.optionalFieldOf("heatStressTicks", 0).forGetter(SaveRamp::heatStressTicks),
+                Codec.INT.optionalFieldOf("coldEscalationTicks", 0).forGetter(SaveRamp::coldEscalationTicks),
+                Codec.INT.optionalFieldOf("heatEscalationTicks", 0).forGetter(SaveRamp::heatEscalationTicks)
+        ).apply(i, SaveRamp::new));
+    }
+
     // ==================== PLAYER TEMPERATURE STATE ====================
 
     public static final class PlayerTempData {
@@ -271,7 +281,9 @@ public final class TemperatureData {
                         .forGetter(PlayerTempData::toSaveExt),
                 SaveBio.CODEC.optionalFieldOf("bio",
                         new SaveBio(0.0, 0, 19.0, false, false, false, false, false, 0, -1L, 0))
-                        .forGetter(PlayerTempData::toSaveBio)
+                        .forGetter(PlayerTempData::toSaveBio),
+                SaveRamp.CODEC.optionalFieldOf("ramp", new SaveRamp(0, 0, 0, 0))
+                        .forGetter(PlayerTempData::toSaveRamp)
         ).apply(i, PlayerTempData::new));
 
         // 2-Node Persistent Bioheat State
@@ -428,8 +440,6 @@ public final class TemperatureData {
         public int cachedSkyLight = 15;
         public int cachedSurfaceYDiff;
         public int cachedUndergroundZone;
-        public double cachedDistantLavaProx;
-        public double cachedDistantIceProx;
         public int cachedNearbyPlayers;
         public double cachedNearbyPets;
         public int cachedNearbyLivestock;
@@ -581,7 +591,11 @@ public final class TemperatureData {
             this.lastSyncedSkin = this.skinTemp;
         }
 
-        public PlayerTempData(SaveCore c, SaveExt e, SaveBio b) {
+        public PlayerTempData(SaveCore c, SaveExt e, SaveBio b, SaveRamp r) {
+            this.coldStressTicks = Math.max(0, r.coldStressTicks());
+            this.heatStressTicks = Math.max(0, r.heatStressTicks());
+            this.coldEscalationTicks = Math.max(0, r.coldEscalationTicks());
+            this.heatEscalationTicks = Math.max(0, r.heatEscalationTicks());
             this.coreTemp = Double.isFinite(c.coreTemp()) ? Mth.clamp(c.coreTemp(), 25.0, 45.0) : TemperatureState.NEUTRAL_C;
             this.skinTemp = Double.isFinite(c.skinTemp()) ? Mth.clamp(c.skinTemp(), 4.0, 44.5) : TemperatureState.NEUTRAL_SKIN_C;
             this.targetTemp = this.coreTemp;
@@ -632,6 +646,10 @@ public final class TemperatureData {
             this.lastSyncedCore = this.coreTemp;
             this.lastSyncedSkin = this.skinTemp;
             this.wasStuffy = this.indoorHeatBuildup > 0.72;
+        }
+
+        private SaveRamp toSaveRamp() {
+            return new SaveRamp(coldStressTicks, heatStressTicks, coldEscalationTicks, heatEscalationTicks);
         }
 
         private SaveCore toSaveCore() {
@@ -782,8 +800,6 @@ public final class TemperatureData {
             cachedSkyLight = 15;
             cachedSurfaceYDiff = 0;
             cachedUndergroundZone = 0;
-            cachedDistantLavaProx = 0.0;
-            cachedDistantIceProx = 0.0;
             rawMildSum = 0.0;
             rawLampSum = 0.0;
             rawDomesticSum = 0.0;

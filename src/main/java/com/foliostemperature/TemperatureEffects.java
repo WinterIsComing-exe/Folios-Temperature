@@ -658,10 +658,6 @@ public final class TemperatureEffects {
             // Preserve recentAmbientAvg so portal thermal shocks actually trigger!
             data.clearSpatialRuntime();
             TemperatureRoomScanner.clearExtra(player.getUUID());
-            data.coldEscalationTicks = 0;
-            data.heatEscalationTicks = 0;
-            data.coldStressTicks = 0;
-            data.heatStressTicks = 0;
             data.adrenalineTicks = 0;
             data.scenarioOverride = "";
             data.scenarioOverrideTicks = 0;
@@ -938,10 +934,10 @@ public final class TemperatureEffects {
                     "[Folio's Temp P10 | %s | Hooks: %s]\n"
                             + "Core: %.2fC / %.1fF | Skin: %.2fC -> Eq: %.2fC (%+.3fC/s, k=%.4f/s) | Felt: %.1fC | %s [%s] Esc:%d\n"
                             + "Biome: %.1f | Season: %+.1f | Front: %+.1f | Sun: %+.1f | Alt: %+.1f | CaveGeo: %+.1f (Z:%d Sky:%d) | Hollow: %+.1f\n"
-                            + "Water: %db (sub:%.2f) %s %.1fC Vent:%.2f | Wind: %.1fkm/h (WC %+.1f) | RH:%.0f%% (HI %+.1f) Roof:%d Leaf:%d\n"
+                            + "Water: %db (sub:%.2f) %s %.1fC Vent:%.2f | Wind: %.1fkm/h | RH:%.0f%% Roof:%d Leaf:%d\n"
                             + "Room Vol:%d W:%.1f Insul:%.2f Lag:%+.1f Stuffy:%.0f%%(%+.1f) Leak:%.0f%%(%+.1f) Sauna:%s PoolEnc:%s\n"
-                            + "Rad: M%+.1f D%+.1f S%+.1f L%+.1f C-%+.1f Soul-%+.1f | Fan:%+.1f | Floor:%+.1f | ExtWet:%.0f%%(%+.1f)\n"
-                            + "Act:%+.1f Armor:%+.1f Albedo:%+.1f Ench:%+.1f Acclim:%.2f(%+.1f) Pets:%+.1f Mobs:%+.1f | After:%ds Grace:%ds",
+                            + "Fan:%+.1f | Floor:%+.1f | ExtWet:%.0f%%(%+.1f)\n"
+                            + "Act:%+.1f Armor:%+.1f Acclim:%.2f Pets:%+.1f | After:%ds Grace:%ds",
                     TemperatureConfig.COMMON.balancePreset.get().name(),
                     TemperatureCompat.getActiveHooksSummary(),
                     d.coreTemp, TemperatureState.toFahrenheit(d.coreTemp), d.skinTemp, d.targetTemp,
@@ -949,15 +945,14 @@ public final class TemperatureEffects {
                     d.dbgBiome, d.dbgSeason, d.dbgWeatherFront, d.dbgSolar, d.dbgAltitude,
                     d.dbgUnderground, d.cachedUndergroundZone, d.cachedSkyLight, d.dbgFrostHollow,
                     d.waterDepth, d.submersionFrac, d.aquiferWater ? "AQUIFER" : "OPEN", d.dbgWaterTemp, d.hydroVentProx,
-                    d.dbgWindKmh, d.dbgWindChillDelta, d.dbgHumidityPct, d.dbgHeatIndexDelta, d.cachedRoofHits, d.cachedLeafHits,
+                    d.dbgWindKmh, d.dbgHumidityPct, d.cachedRoofHits, d.cachedLeafHits,
                     d.cachedRoomVolume, d.roomTotalWatts, d.cachedInsulationFactor, d.roomThermalLag,
                     d.indoorHeatBuildup * 100.0, d.dbgStuffyHeat, d.cachedOpeningLeak * 100.0, d.dbgLeakPull,
                     d.cachedSauna ? "Y" : "N", d.cachedEnclosedForPool ? "Y" : "N",
-                    d.dbgRadiantMild, d.dbgRadiantDomestic, d.dbgRadiantStrong, d.dbgRadiantLava,
-                    d.dbgRadiantCold, d.dbgSoulCool, d.dbgFanEffect, d.dbgFloorEffect,
+                    d.dbgFanEffect, d.dbgFloorEffect,
                     d.externalWetness * 100.0, d.dbgWetnessEffect,
-                    d.dbgActivity, d.dbgArmorEffect, d.dbgDyedAlbedo, d.dbgEnchantEffect,
-                    d.acclimation, d.dbgAcclimEffect, d.dbgAnimalWarmth, d.dbgMobEffect,
+                    d.dbgActivity, d.dbgArmorEffect,
+                    d.acclimation, d.dbgAnimalWarmth,
                     d.afterdropTicks / 20, Math.max(0, d.graceTicks) / 20);
         }
 

@@ -75,7 +75,7 @@ public final class TemperatureHud {
     private static final float CHIP_SCALE = 0.66f;
     private static final float WHISPER_SCALE = 0.68f;
 
-    private static final int ICON_SIZE = 16; // blitted 1:1, one texel per GUI pixel
+    private static final int ICON_SIZE = 9; // same size as vanilla hearts, blitted 1:1
     private static final double SIGNIFICANT_RATE = 0.012;
     private static final double URGENT_RATE = 0.08;
 
@@ -593,7 +593,7 @@ public final class TemperatureHud {
         mainTip.add(Component.literal("Shift+drag in chat to move (Right-click resets)").withStyle(ChatFormatting.DARK_GRAY));
         hoverBoxes.add(new HoverBox(avatarX, baseY, hudTotalW, BARS_H, mainTip));
 
-        int chipY = topAnchored ? baseY + BARS_H + 3 : baseY - ICON_SIZE - 4;
+        int chipY = topAnchored ? baseY + BARS_H + 2 : baseY - ICON_SIZE - 2;
         boolean hasChips = false;
         if (mode == HudMode.FULL && TemperatureConfig.CLIENT.showBuffBadges.get()) {
             hasChips = renderStatusChips(gfx, mc, sw, avatarX, chipY,
@@ -860,10 +860,10 @@ public final class TemperatureHud {
         int coldX = bx;
         int hotX = bx + LINE_OUTER_W + LINE_GAP;
 
-        double coldFrac = Mth.clamp((TemperatureState.NEUTRAL_C - displayTemp)
-                / (TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C), 0.0, 1.0);
-        double hotFrac = Mth.clamp((displayTemp - TemperatureState.NEUTRAL_C)
-                / (TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C), 0.0, 1.0);
+        double coldFrac = barFrac((TemperatureState.NEUTRAL_C - displayTemp)
+                / (TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C));
+        double hotFrac = barFrac((displayTemp - TemperatureState.NEUTRAL_C)
+                / (TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C));
 
         boolean isBalanced = state == TemperatureState.BALANCED;
         boolean coldDanger = state.isDangerPulse() && displayTemp < TemperatureState.NEUTRAL_C;
@@ -871,7 +871,7 @@ public final class TemperatureHud {
 
         int barRimCol = argb((avatarRimCol >>> 24) & 0xFF, 0.80, avatarRimCol);
         drawThinSlot(gfx, coldX, by, LINE_OUTER_W, BARS_H, barRimCol, argb(70, alpha, 0x101418));
-        drawThinSlot(gfx, hotX, by, LINE_OUTER_W, BARS_H, barRimCol, argb(70, alpha, 0x101418));
+        drawThinSlot(gfx, hotX, by, LINE_OUTER_W, BARS_H, barRimCol, argb(70, alpha, 0x3A1012));
         // Unlit segments stay see-through so the world shows behind them
         for (int r = 0; r < BAR_INNER_H; r++) {
             int py = by + BARS_H - 2 - r;
@@ -883,14 +883,14 @@ public final class TemperatureHud {
         // Faint rapid-shift ghost lag trail
         if (Math.abs(rate) >= 0.08 || Math.abs(lagTemp - displayTemp) >= 0.30) {
             if (lagTemp < 36.85) {
-                double lf = Mth.clamp((TemperatureState.NEUTRAL_C - lagTemp)
-                        / (TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C), 0.0, 1.0);
+                double lf = barFrac((TemperatureState.NEUTRAL_C - lagTemp)
+                        / (TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C));
                 int lagLit = Math.max(1, (int) Math.round(lf * BAR_INNER_H));
                 gfx.fill(coldX + 1, by + BARS_H - 1 - lagLit, coldX + 4, by + BARS_H - 1, argb(85, alpha, 0xB8F0FF));
             }
             if (lagTemp > 37.15) {
-                double lf = Mth.clamp((lagTemp - TemperatureState.NEUTRAL_C)
-                        / (TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C), 0.0, 1.0);
+                double lf = barFrac((lagTemp - TemperatureState.NEUTRAL_C)
+                        / (TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C));
                 int lagLit = Math.max(1, (int) Math.round(lf * BAR_INNER_H));
                 gfx.fill(hotX + 1, by + BARS_H - 1 - lagLit, hotX + 4, by + BARS_H - 1, argb(85, alpha, 0xFFD0A0));
             }
@@ -902,10 +902,11 @@ public final class TemperatureHud {
                 int colRgb = sampleColdGradient(r / (double) Math.max(1, BAR_INNER_H - 1));
                 int py = by + BARS_H - 2 - r;
                 if (r == lit - 1 || (coldDanger && blinkOn)) colRgb = TemperatureState.lerpRgb(colRgb, 0xFFFFFF, 0.45);
-                gfx.fill(coldX + 1, py, coldX + 3, py + 1, argb(250, alpha, colRgb));
+                drawBarRow(gfx, coldX + 1, py, r, colRgb, alpha);
             }
         } else if (isBalanced) {
-            gfx.fill(coldX + 1, by + BARS_H - 3, coldX + 3, by + BARS_H - 1, argb(225, alpha, 0x3AD46B));
+            drawBarRow(gfx, coldX + 1, by + BARS_H - 2, 0, 0x3AD46B, alpha);
+            drawBarRow(gfx, coldX + 1, by + BARS_H - 3, 1, 0x3AD46B, alpha);
         }
 
         if (displayTemp > 37.15) {
@@ -914,23 +915,25 @@ public final class TemperatureHud {
                 int colRgb = sampleHotGradient(r / (double) Math.max(1, BAR_INNER_H - 1));
                 int py = by + BARS_H - 2 - r;
                 if (r == lit - 1 || (hotDanger && blinkOn)) colRgb = TemperatureState.lerpRgb(colRgb, 0xFFFFFF, 0.42);
-                gfx.fill(hotX + 1, py, hotX + 3, py + 1, argb(250, alpha, colRgb));
+                drawBarRow(gfx, hotX + 1, py, r, colRgb, alpha);
             }
         } else if (isBalanced) {
-            gfx.fill(hotX + 1, by + BARS_H - 3, hotX + 3, by + BARS_H - 1, argb(225, alpha, 0x3AD46B));
+            drawBarRow(gfx, hotX + 1, by + BARS_H - 2, 0, 0x3AD46B, alpha);
+            drawBarRow(gfx, hotX + 1, by + BARS_H - 3, 1, 0x3AD46B, alpha);
         }
 
-        // Target marker: white notch across the bar, readable on any fill
+        // Target cursor: a shaded bar in the colour of the level it points at
         if (TemperatureConfig.CLIENT.showTargetPip.get() && Math.abs(serverGoal - displayTemp) >= 0.4) {
             if (serverGoal >= 36.5 && serverGoal <= 37.4) {
-                drawTargetMarker(gfx, displayTemp < 36.5 ? coldX : hotX, by + BARS_H - 3, 0x80FF20, alpha);
+                drawTargetCursor(gfx, displayTemp < 36.5 ? coldX : hotX, by + BARS_H - 3, 0x6FE07A, alpha);
             } else {
                 boolean cold = serverGoal < 36.5;
                 double span = cold ? TemperatureState.NEUTRAL_C - TemperatureState.MIN_DISPLAY_C
                         : TemperatureState.MAX_DISPLAY_C - TemperatureState.NEUTRAL_C;
-                double gf = Mth.clamp(Math.abs(serverGoal - TemperatureState.NEUTRAL_C) / span, 0.0, 1.0);
+                double gf = barFrac(Math.abs(serverGoal - TemperatureState.NEUTRAL_C) / span);
                 int gy = by + BARS_H - 2 - Math.round((float) (gf * (BAR_INNER_H - 1)));
-                drawTargetMarker(gfx, cold ? coldX : hotX, Mth.clamp(gy, by + 2, by + BARS_H - 3), 0xFFFFFF, alpha);
+                drawTargetCursor(gfx, cold ? coldX : hotX, Mth.clamp(gy, by + 2, by + BARS_H - 3),
+                        cold ? sampleColdGradient(gf) : sampleHotGradient(gf), alpha);
             }
         }
     }
@@ -943,10 +946,30 @@ public final class TemperatureHud {
         gfx.fill(x + 2, y, x + 3, y + 1, argb(255, alpha, TemperatureState.lerpRgb(rgb, 0x200830, 0.30)));
     }
 
-    /** Notch inside one frame, so it never bridges the gap between the bars. */
-    private static void drawTargetMarker(GuiGraphics gfx, int x, int y, int rgb, double alpha) {
-        gfx.fill(x, y - 1, x + LINE_OUTER_W, y + 2, argb(255, alpha, 0x000000));
-        gfx.fill(x, y, x + LINE_OUTER_W, y + 1, argb(255, alpha, rgb));
+    /** Drawn in half-GUI-pixel steps: outline, highlight, colour, shade, outline. */
+    private static void drawTargetCursor(GuiGraphics gfx, int barX, int y, int rgb, double alpha) {
+        double scale = Math.max(1.0, Minecraft.getInstance().getWindow().getGuiScale());
+        int px = Math.max(1, (int) Math.round(scale / 2.0));
+        int left = (int) Math.round(barX * scale) - px;
+        int right = (int) Math.round((barX + LINE_OUTER_W) * scale) + px;
+        int top = (int) Math.round((y + 0.5) * scale - 2.5 * px);
+        int outline = argb(255, alpha, TemperatureState.lerpRgb(rgb, 0x05080D, 0.82));
+
+        gfx.pose().pushPose();
+        gfx.pose().scale((float) (1.0 / scale), (float) (1.0 / scale), 1.0f);
+        gfx.fill(left + px, top, right - px, top + 5 * px, outline);
+        gfx.fill(left, top + px, right, top + 4 * px, outline);
+        int[] tones = {TemperatureState.lerpRgb(rgb, 0xFFFFFF, 0.65), TemperatureState.lerpRgb(rgb, 0xFFFFFF, 0.20),
+                TemperatureState.lerpRgb(rgb, 0x200830, 0.25)};
+        for (int row = 0; row < tones.length; row++) {
+            gfx.fill(left + px, top + (row + 1) * px, right - px, top + (row + 2) * px, argb(255, alpha, tones[row]));
+        }
+        gfx.pose().popPose();
+    }
+
+    /** Widens small changes around 37 C so the bars visibly move in normal play. */
+    private static double barFrac(double linear) {
+        return Math.pow(Mth.clamp(linear, 0.0, 1.0), 0.55);
     }
 
     private static int sampleColdGradient(double f) {
@@ -1158,7 +1181,7 @@ public final class TemperatureHud {
         }
         if ((cf & CF_HEARTH_WARMTH) != 0) {
             chips.add(new StatusChip("hearth", 3, "hearth_warmth", 0xFFE4B8, 0xFFAC46,
-                    exact ? "+1HP/5s" : tr("hearth"), -1,
+                    exact ? "+1HP/8s" : tr("hearth"), -1,
                     trTip("hearth", "title", "Hearth Warmth"), trTip("hearth", "hint", "Gentle recovery while sheltered and warming.")));
         } else if (ClientCache.bedWarmthTicks > 0) {
             chips.add(new StatusChip("bed_warm", 3, "bed_warmth", 0xFFE2DC, 0xF0B0A8, tr("bed_warm"),
@@ -1218,6 +1241,14 @@ public final class TemperatureHud {
                     trTip(fresh ? "hot_meal" : "meal", "hint", "Mild cold comfort from a hearty meal.")));
         }
 
+        // Conditions already shown as status effects don't need a second icon here.
+        if (mc.player != null) {
+            chips.removeIf(chip -> (chip.id().equals("stiff") && mc.player.hasEffect(FoliosTemperature.STIFF_FINGERS_EFFECT))
+                    || (chip.id().equals("shock") && mc.player.hasEffect(FoliosTemperature.THERMAL_SHOCK_EFFECT))
+                    || (chip.id().equals("slow") && mc.player.hasEffect(net.minecraft.world.effect.MobEffects.MOVEMENT_SLOWDOWN))
+                    || (chip.id().equals("weak") && mc.player.hasEffect(net.minecraft.world.effect.MobEffects.WEAKNESS)));
+        }
+
         if (chips.isEmpty()) {
             activeChipIds.clear();
             chipAppearTimes.clear();
@@ -1244,12 +1275,11 @@ public final class TemperatureHud {
 
         int minAllowedX = hotbarRight ? Math.max(2, startX) : 2;
         int maxAllowedX = sw - 4;
-        // Sprites carry 2px of transparent side padding: offset it so the art lines up with the avatar edge.
-        int x = Math.max(minAllowedX, startX - 2);
+        int x = Math.max(minAllowedX, startX);
         if (!hotbarRight && rightAnchored) {
             int estW = 0;
             for (int i = 0; i < Math.min(chips.size(), 7); i++) {
-                estW += (i < maxText ? (ICON_SIZE + 2 + Math.round(font.width(chips.get(i).text()) * CHIP_SCALE)) : ICON_SIZE) + 2;
+                estW += (i < maxText ? (ICON_SIZE + 1 + Math.round(font.width(chips.get(i).text()) * CHIP_SCALE)) : ICON_SIZE) + 3;
             }
             if (startX + estW > maxAllowedX && style != HudChipStyle.FULL_TEXT) {
                 x = Math.max(0, maxAllowedX - estW);
@@ -1262,7 +1292,7 @@ public final class TemperatureHud {
         for (int i = 0; i < chips.size(); i++) {
             StatusChip chip = chips.get(i);
             boolean withText = i < maxText;
-            int chipW = withText ? (ICON_SIZE + 2 + Math.round(font.width(chip.text()) * CHIP_SCALE)) : ICON_SIZE;
+            int chipW = withText ? (ICON_SIZE + 1 + Math.round(font.width(chip.text()) * CHIP_SCALE)) : ICON_SIZE;
             int reserveN = (i < chips.size() - 1) ? 14 : 0;
             if (i > 0 && x + chipW + reserveN > maxAllowedX) break;
 
@@ -1276,14 +1306,14 @@ public final class TemperatureHud {
 
             // Thin 1px duration bar drawn 1px BELOW sprite (never clips bottom pixel outline!)
             if (chip.progress() >= 0.0) {
-                int barW = Math.max(1, (int) Math.round(Mth.clamp(chip.progress(), 0.0, 1.0) * (ICON_SIZE - 4)));
-                gfx.fill(x + 2, drawY + ICON_SIZE + 1, x + ICON_SIZE - 2, drawY + ICON_SIZE + 2, argb(145, alpha, 0x0A0E14));
-                gfx.fill(x + 2, drawY + ICON_SIZE + 1, x + 2 + barW, drawY + ICON_SIZE + 2, argb(235, alpha, chip.barRgb()));
+                int barW = Math.max(1, (int) Math.round(Mth.clamp(chip.progress(), 0.0, 1.0) * ICON_SIZE));
+                gfx.fill(x, drawY + ICON_SIZE, x + ICON_SIZE, drawY + ICON_SIZE + 1, argb(145, alpha, 0x0A0E14));
+                gfx.fill(x, drawY + ICON_SIZE, x + barW, drawY + ICON_SIZE + 1, argb(235, alpha, chip.barRgb()));
             }
 
             if (withText) {
                 gfx.pose().pushPose();
-                gfx.pose().translate(x + ICON_SIZE + 2.0f, drawY + 7.0f - 4.0f * CHIP_SCALE, 0.0f);
+                gfx.pose().translate(x + ICON_SIZE + 1.0f, drawY + 4.5f - 4.0f * CHIP_SCALE, 0.0f);
                 gfx.pose().scale(CHIP_SCALE, CHIP_SCALE, 1.0f);
                 drawSoftText(gfx, font, chip.text(), 0, 0, chip.accentRgb(), alpha);
                 gfx.pose().popPose();
@@ -1294,7 +1324,7 @@ public final class TemperatureHud {
                     Component.literal(chip.tooltipHint()).withStyle(ChatFormatting.GRAY)
             )));
 
-            x += chipW + 2;
+            x += chipW + 3;
             drawn++;
         }
         RenderSystem.disableBlend();
@@ -1302,7 +1332,7 @@ public final class TemperatureHud {
         int overflow = chips.size() - drawn;
         if (overflow > 0) {
             gfx.pose().pushPose();
-            gfx.pose().translate(Math.min(x, maxAllowedX - 12), y + 7.0f - 4.0f * CHIP_SCALE, 0.0f);
+            gfx.pose().translate(Math.min(x, maxAllowedX - 12), y + 9.0f - 4.0f * CHIP_SCALE, 0.0f);
             gfx.pose().scale(CHIP_SCALE, CHIP_SCALE, 1.0f);
             drawSoftText(gfx, font, "+" + overflow, 0, 0, 0xB8C8D8, alpha);
             gfx.pose().popPose();

@@ -142,6 +142,7 @@ public final class TemperatureRoomScanner {
         public BlockPos lastBiomePos;
 
         LongOpenHashSet roomAirSet;
+        double roomSourceWatts;
         LongOpenHashSet roomBorderSet;
         long lastTouchNanos = System.nanoTime();
         String dimensionKey = "";
@@ -149,6 +150,7 @@ public final class TemperatureRoomScanner {
 
         public void resetRoomSets() {
             roomAirSet = null;
+            roomSourceWatts = 0.0;
             roomBorderSet = null;
             hasRoomMembership = false;
             crossVentMult = 1.0;
@@ -286,11 +288,6 @@ public final class TemperatureRoomScanner {
                 || (player.tickCount + player.getId()) % 10 == 0;
         if (!needsRadiant) return;
 
-        boolean teleported = data.lastScanPos != null && pos.distSqr(data.lastScanPos) > 576.0;
-        if (teleported) {
-            extra.resetTransientAll();
-            data.lastBfsPos = null;
-        }
         data.lastScanPos = pos.immutable();
 
         boolean ultraWarm = isUltraWarmDimension(level);
@@ -327,7 +324,7 @@ public final class TemperatureRoomScanner {
         double moveDistSq = data.lastBfsPos == null ? Double.MAX_VALUE : pos.distSqr(data.lastBfsPos);
         double distThresholdSq = realDispSpeed > 0.35 ? 16.0 : 4.0;
         boolean exitedCachedRoom = extra.hasRoomMembership && !extra.isInsideOrBorder(eyePos.getX(), eyePos.getY(), eyePos.getZ());
-        boolean forceBfs = data.lastBfsPos == null || dimChanged || waterChanged || teleported;
+        boolean forceBfs = data.lastBfsPos == null || dimChanged || waterChanged;
         int staggeredInterval = BFS_INTERVAL_TICKS + (player.getId() & 7);
         boolean needsBfs = forceBfs
                 || (sinceBfs >= MIN_BFS_INTERVAL_TICKS && (moveDistSq > distThresholdSq || exitedCachedRoom))
@@ -337,12 +334,6 @@ public final class TemperatureRoomScanner {
             data.lastBfsPos = pos.immutable();
             data.lastBfsTick = player.tickCount - (player.getId() & 7);
             updateRoomAndShelter(level, pos, eyePos, inRealWater, hasSky, data, extra);
-            if (!inRealWater && data.shelterKind != ShelterKind.INDOORS && data.shelterKind != ShelterKind.LARGE_HALL) {
-                scanDistantLavaAndIce(level, eyePos, data);
-            } else {
-                data.cachedDistantLavaProx = 0.0;
-                data.cachedDistantIceProx = 0.0;
-            }
         }
 
         updateNearbyBlocks(level, pos, eyePos, ultraWarm, data, extra);
@@ -859,44 +850,6 @@ public final class TemperatureRoomScanner {
         extra.sunShadowStrength = shadowStr;
     }
 
-    // ==================== OCCLUDED DISTANT LAVA / ICE PROBE ====================
-
-    private static void scanDistantLavaAndIce(ServerLevel level, BlockPos eyePos, PlayerTempData data) {
-        double lavaProx = 0.0;
-        double iceProx = 0.0;
-        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
-        OcclusionResult occ = new OcclusionResult();
-        int[] dys = {-2, 0, 2};
-        int[] dists = {6, 8, 10, 12};
-
-        for (int[] d : WALL_DIRS_4) {
-            for (int dist : dists) {
-                for (int dy : dys) {
-                    int bx = eyePos.getX() + d[0] * dist;
-                    int by = eyePos.getY() + dy;
-                    int bz = eyePos.getZ() + d[1] * dist;
-                    m.set(bx, by, bz);
-                    if (!level.isLoaded(m)) continue;
-                    BlockState s = level.getBlockState(m);
-                    boolean isLava = s.is(Blocks.LAVA) || s.is(Blocks.LAVA_CAULDRON);
-                    boolean isIce = s.is(Blocks.BLUE_ICE) || s.is(Blocks.PACKED_ICE);
-                    if (!isLava && !isIce) continue;
-
-                    double mult = marchDdaRay(level,
-                            eyePos.getX() + 0.5, eyePos.getY() + 0.25, eyePos.getZ() + 0.5,
-                            bx + 0.5, by + 0.5, bz + 0.5, bx, by, bz, occ, 20);
-                    if (mult <= 0.15) continue;
-
-                    double raw = Mth.clamp(1.0 - (dist - 4.0) / 9.5, 0.0, 1.0) * mult;
-                    if (isLava) lavaProx = Math.max(lavaProx, raw);
-                    else iceProx = Math.max(iceProx, raw);
-                }
-            }
-        }
-        data.cachedDistantLavaProx = lavaProx;
-        data.cachedDistantIceProx = iceProx;
-    }
-
     // ==================== BFS ROOM SIMULATOR (SI WALL U-VALUE, C_ROOM, STACK H) ====================
 
     private static void updateRoomAndShelter(ServerLevel level, BlockPos pos, BlockPos eyePos,
@@ -1061,7 +1014,7 @@ public final class TemperatureRoomScanner {
         boolean sawOpenDoor = false, sawDoorOrGlass = (glassRoofHits + tintedRoofHits) > 0, hitCap = false;
         int escapeMask = 0, fenceEscapeMask = 0;
         double bleedWarm = 0.0, bleedCold = 0.0, bleedSoul = 0.0;
-
+        double roomSourceW = 0.0;
         int originX = eyePos.getX(), originY = eyePos.getY(), originZ = eyePos.getZ();
         BlockPos.MutableBlockPos beyond = new BlockPos.MutableBlockPos();
 
@@ -1103,7 +1056,19 @@ public final class TemperatureRoomScanner {
                 }
 
                 BlockState ns = level.getBlockState(cursor);
-
+                if (isLitHeatBlock(ns)) {
+                    byte hk = classifyBlock(ns.getBlock(), ns);
+                    roomSourceW += (hk == BK_LAVA || hk == BK_LAVA_CAULDRON) ? 130.0 : (hk == BK_CAMPFIRE ? 1400.0 : 600.0);
+                }
+                // A one-wide gap in a built wall counts as a doorway, so small rooms stay separate
+                if (isDoorway(level, cursor, dir)) {
+                    visited.add(nKey);
+                    roomBorders.add(nKey);
+                    if (ny > originY) highVents++;
+                    else lowVents++;
+                    ventMask |= horizBit(nx - originX, nz - originZ);
+                    continue;
+                }
                 if (ns.is(Blocks.WATER) && ny >= originY - 2 && ny <= originY + 1) {
                     visited.add(nKey);
                     roomAir.add(nKey);
@@ -1209,6 +1174,7 @@ public final class TemperatureRoomScanner {
             }
         }
 
+        extra.roomSourceWatts = Math.min(4500.0, roomSourceW);
         int escapeSides = Integer.bitCount(escapeMask);
         int fenceEscapeSides = Integer.bitCount(fenceEscapeMask);
         extra.openEscapeSides = escapeSides;
@@ -1300,6 +1266,33 @@ public final class TemperatureRoomScanner {
                 || data.cachedFurnace || data.cachedSmoker || data.cachedStoveProx > 0.1;
         if (isNaturalCave && !hasPlacedLights) data.shelterKind = ShelterKind.CAVE;
         else if (data.shelterKind == ShelterKind.CAVE && (!isNaturalCave || hasPlacedLights)) data.shelterKind = ShelterKind.INDOORS;
+    }
+
+    private static boolean isDoorway(ServerLevel level, BlockPos at, Direction dir) {
+        BlockState here = level.getBlockState(at);
+        // Real doors and grates keep their own open/closed handling
+        if (!dir.getAxis().isHorizontal() || !isBfsPassable(here) || isOpenThreshold(here) || isPermeableGrille(here)) return false;
+        Direction side = dir.getClockWise();
+        int a = gapTo(level, at, side);
+        int b = gapTo(level, at, side.getOpposite());
+        if (a < 0 || b < 0 || a + b > 1) return false; // openings 1 or 2 blocks wide
+        if (!isSolidWallBlock(level.getBlockState(at.above())) && !isSolidWallBlock(level.getBlockState(at.above(2)))) return false;
+        BlockPos next = at.relative(dir);
+        // Only a doorway if the space beyond is wider than the gap (so corridors are not cut)
+        return isBfsPassable(level.getBlockState(next))
+                && (isBfsPassable(level.getBlockState(next.relative(side, a + 1)))
+                || isBfsPassable(level.getBlockState(next.relative(side.getOpposite(), b + 1))));
+    }
+
+    /** Open cells between this one and a built wall (0 or 1), or -1 if there is no wall that close. */
+    private static int gapTo(ServerLevel level, BlockPos at, Direction side) {
+        if (isBuiltWall(level, at.relative(side))) return 0;
+        return isBfsPassable(level.getBlockState(at.relative(side))) && isBuiltWall(level, at.relative(side, 2)) ? 1 : -1;
+    }
+
+    private static boolean isBuiltWall(ServerLevel level, BlockPos at) {
+        BlockState s = level.getBlockState(at);
+        return isSolidWallBlock(s) && isCraftedBlock(s);
     }
 
     private static int horizBit(int dx, int dz) {
@@ -1490,10 +1483,10 @@ public final class TemperatureRoomScanner {
         boolean checkRoomMembership = extra.hasRoomMembership;
 
         for (int dx = -4; dx <= 4; dx++) {
-            for (int dy = -2; dy <= 4; dy++) {
+            for (int dy = -5; dy <= 4; dy++) {
                 for (int dz = -4; dz <= 4; dz++) {
                     double distSq = dx * dx + dy * dy + dz * dz;
-                    if (distSq > 25.0) continue;
+                    if (distSq > (dy < -2 ? 41.0 : 25.0)) continue;
 
                     int bx = pos.getX() + dx;
                     int by = pos.getY() + dy;
@@ -1502,6 +1495,7 @@ public final class TemperatureRoomScanner {
                     if (!level.isLoaded(cursor)) continue;
                     BlockState state = level.getBlockState(cursor);
                     if (state.isAir()) continue;
+                    if (dy < -2 && !state.is(Blocks.LAVA)) continue; // deeper cells only look for lava
 
                     double dist = Math.sqrt(distSq);
                     Block b = state.getBlock();
@@ -1532,7 +1526,7 @@ public final class TemperatureRoomScanner {
                     double dyHeat = eyePos.getY() - by;
                     double plume = dyHeat > 0 ? (1.0 + Math.min(0.75, dyHeat * 0.30)) : (dyHeat < -1 ? 0.80 : 1.0);
                     double falloff = (1.0 / (1.0 + dist * 0.58)) * occ;
-                    double prox = Mth.clamp(1.0 - dist / 4.6, 0.0, 1.0) * occ;
+                    double prox = Mth.clamp(1.0 - dist / (dy < -2 ? 6.4 : 4.6), 0.0, 1.0) * occ;
                     double wattOcc = inSameRoom ? occ : (occ * 0.15);
 
                     if (isSoulBlockSafe(b, bk)) {
